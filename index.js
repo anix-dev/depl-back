@@ -8,6 +8,7 @@ import { router as distributorsRoute } from "./routes/distributors.js";
 import { router as brandOnboardingRoute } from "./routes/brandOnboarding.js";
 import { router as activityRoute } from "./routes/activityLogs.js";
 import { router as activityUserRoute } from "./routes/activity_user.js";
+import { mountProductsSkus } from "./products-skus/mount.js";
 import compression from 'compression';
 import { getPool } from "./db.js";
 import { authMiddleware } from "./middleware/authMiddleware.js";
@@ -37,6 +38,7 @@ app.use("/api/distributors", distributorsRoute);
 app.use("/api/brand-onboarding", authMiddleware, brandOnboardingRoute);
 app.use("/api/activity", authMiddleware, activityRoute);
 app.use("/api/activity-user", authMiddleware, activityUserRoute);
+mountProductsSkus(app, authMiddleware);
 app.use(express.static("public"));
 app.use((err, req, res, next) => {
   const message = err?.message ?? "Server error";
