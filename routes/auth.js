@@ -4,6 +4,7 @@ import jwt from "jsonwebtoken";
 import multer from "multer";
 import { getPool } from "../db.js";
 import { assertLoginRoleAccess } from "../lib/userAccess.js";
+import { writeAppActivityLog } from "../lib/appActivityLog.js";
 
 export const router = express.Router();
 const pool = getPool();
@@ -350,9 +351,21 @@ router.post("/login", parseAuthForm, async (req, res) => {
     // }
 
     const tokens = issueTokenPair(userId);
+    const publicUser = toPublicUser(user.rows[0]);
+
+    await writeAppActivityLog(req, {
+      event_type: "login",
+      action: "login",
+      route: "/login",
+      success: true,
+      user_id: userId,
+      user_email: publicUser?.email ?? user.rows[0].email ?? null,
+      metadata: { source: "depletions_auth_login" },
+    });
+
     res.json({
       ...tokens,
-      user: toPublicUser(user.rows[0])
+      user: publicUser,
       // roles: roleAccess.roles,
       // permissions: roleAccess.permissions,
     });

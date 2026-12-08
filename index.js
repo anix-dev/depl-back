@@ -6,6 +6,8 @@ import { router as authRoute } from "./routes/auth.js";
 import { router as fileImportsRoute } from "./routes/fileImports.js";
 import { router as distributorsRoute } from "./routes/distributors.js";
 import { router as brandOnboardingRoute } from "./routes/brandOnboarding.js";
+import { router as activityRoute } from "./routes/activityLogs.js";
+import { router as activityUserRoute } from "./routes/activity_user.js";
 import compression from 'compression';
 import { getPool } from "./db.js";
 import { authMiddleware } from "./middleware/authMiddleware.js";
@@ -33,6 +35,8 @@ app.use("/api/users", authMiddleware, usersRoute);
 app.use("/api/file-imports", fileImportsRoute);
 app.use("/api/distributors", distributorsRoute);
 app.use("/api/brand-onboarding", authMiddleware, brandOnboardingRoute);
+app.use("/api/activity", authMiddleware, activityRoute);
+app.use("/api/activity-user", authMiddleware, activityUserRoute);
 app.use(express.static("public"));
 app.use((err, req, res, next) => {
   const message = err?.message ?? "Server error";
