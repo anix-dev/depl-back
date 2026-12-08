@@ -1,0 +1,51 @@
+import "./loadEnv.js";
+import express from "express";
+import cors from "cors";
+import { router as usersRoute } from "./routes/users.js";
+import { router as authRoute } from "./routes/auth.js";
+import { router as fileImportsRoute } from "./routes/fileImports.js";
+import { router as distributorsRoute } from "./routes/distributors.js";
+import { router as brandOnboardingRoute } from "./routes/brandOnboarding.js";
+import compression from 'compression';
+import { getPool } from "./db.js";
+import { authMiddleware } from "./middleware/authMiddleware.js";
+const pool = getPool();
+const app = express();
+app.use(compression());
+app.set("trust proxy", 1);
+app.use(express.json({ limit: "6mb" }));
+app.use(
+  express.text({
+    type: ["application/xml", "text/xml", "application/xhtml+xml"],
+    limit: "6mb",
+  }),
+);
+app.use(express.urlencoded({ extended: true, limit: "6mb" }));
+app.use(cors());
+app.use((req, res, next) => {
+  res.setHeader("Cross-Origin-Opener-Policy", "same-origin-allow-popups");
+  res.setHeader("Cross-Origin-Embedder-Policy", "require-corp");
+  res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
+  next();
+});
+app.use("/api/auth", authRoute);
+app.use("/api/users", authMiddleware, usersRoute);
+app.use("/api/file-imports", fileImportsRoute);
+app.use("/api/distributors", distributorsRoute);
+app.use("/api/brand-onboarding", authMiddleware, brandOnboardingRoute);
+app.use(express.static("public"));
+app.use((err, req, res, next) => {
+  const message = err?.message ?? "Server error";
+  if (!res.headersSent) {
+    res.status(500).json({ success: false, error: message, data: null });
+  } else {
+    next(err);
+  }
+});
+app.listen(process.env.PORT, () => {
+  console.log(`App running on port ${process.env.PORT}.`);
+});
+
+
+
+
