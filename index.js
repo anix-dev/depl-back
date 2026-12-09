@@ -10,6 +10,8 @@ import { router as activityRoute } from "./routes/activityLogs.js";
 import { router as activityUserRoute } from "./routes/activity_user.js";
 import { mountProductsSkus } from "./products-skus/mount.js";
 import compression from 'compression';
+import fs from "node:fs";
+import path from "node:path";
 import { getPool } from "./db.js";
 import { authMiddleware } from "./middleware/authMiddleware.js";
 const pool = getPool();
@@ -39,7 +41,16 @@ app.use("/api/brand-onboarding", authMiddleware, brandOnboardingRoute);
 app.use("/api/activity", authMiddleware, activityRoute);
 app.use("/api/activity-user", authMiddleware, activityUserRoute);
 mountProductsSkus(app, authMiddleware);
-app.use(express.static("public"));
+const publicDir = path.join(process.cwd(), "public");
+app.use(express.static(publicDir));
+app.get("*", (req, res, next) => {
+  if (req.path.startsWith("/api")) return next();
+  const indexHtml = path.join(publicDir, "index.html");
+  if (fs.existsSync(indexHtml)) {
+    return res.sendFile(indexHtml);
+  }
+  return next();
+});
 app.use((err, req, res, next) => {
   const message = err?.message ?? "Server error";
   if (!res.headersSent) {
