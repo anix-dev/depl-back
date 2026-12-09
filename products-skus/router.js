@@ -2,6 +2,7 @@ import express from "express";
 import { getPool } from "../db.js";
 import { readBodyObject } from "../lib/brandOnboarding.js";
 import { listBrands } from "./brandMeta.js";
+import { listDistributors } from "./distributorMeta.js";
 import { parsePositiveInt } from "./validators.js";
 import {
   fetchCatalog,
@@ -36,12 +37,24 @@ router.get("/brands", async (_req, res) => {
   }
 });
 
+router.get("/distributors", async (_req, res) => {
+  try {
+    const distributors = await listDistributors(pool);
+    return res.json({ success: true, data: distributors });
+  } catch (err) {
+    console.error("GET /api/products-skus/distributors:", err);
+    return sendError(res, err, "Failed to load distributors");
+  }
+});
+
 router.get("/catalog", async (req, res) => {
   try {
-    const brandId = parsePositiveInt(req.query.brand_id ?? req.query.brandId);
+    const distributorId = parsePositiveInt(
+      req.query.distributor_id ?? req.query.distributorId,
+    );
     const search = req.query.search ?? "";
     const status = req.query.status ?? "All status";
-    const data = await fetchCatalog(pool, { brandId, search, status });
+    const data = await fetchCatalog(pool, { distributorId, search, status });
     return res.json({ success: true, data });
   } catch (err) {
     console.error("GET /api/products-skus/catalog:", err);
@@ -136,8 +149,10 @@ router.delete("/aliases/:id", async (req, res) => {
 
 router.get("/export", async (req, res) => {
   try {
-    const brandId = parsePositiveInt(req.query.brand_id ?? req.query.brandId);
-    const rows = await exportCatalogRows(pool, brandId);
+    const distributorId = parsePositiveInt(
+      req.query.distributor_id ?? req.query.distributorId,
+    );
+    const rows = await exportCatalogRows(pool, distributorId);
     return res.json({ success: true, data: { rows } });
   } catch (err) {
     console.error("GET /api/products-skus/export:", err);

@@ -3,6 +3,7 @@ import {
   resolveSupplierId,
   tableExists,
 } from "./brandMeta.js";
+import { loadInventoryMetricsMap } from "./inventoryMetricsService.js";
 import {
   parsePositiveInt,
   normalizeStatus,
@@ -48,16 +49,18 @@ function mapAliasRow(row) {
   };
 }
 
-function mapSkuRow(row, aliasesByProductId) {
+function mapSkuRow(row, aliasesByProductId, inventoryByProductId) {
+  const id = Number(row.id);
   return {
-    id: Number(row.id),
+    id,
     code: row.scribebase_id,
     size: Number(String(row.size || "").replace(/\D/g, "")) || 0,
     pack: Number(row.units_per_case) || 0,
     barcode: row.upc_code || "",
     status: statusToUi(skuStatusFromRow(row)),
-    helmsmanProductId: Number(row.id),
-    aliases: aliasesByProductId.get(Number(row.id)) || [],
+    helmsmanProductId: id,
+    aliases: aliasesByProductId.get(id) || [],
+    inventory: inventoryByProductId?.get(id) || null,
   };
 }
 
@@ -76,18 +79,85 @@ function mapProductRow(row, skusByLine) {
 }
 
 
+async function buildDistributorProductLineFilter(pool, distributorId, params) {
+  const id = parsePositiveInt(distributorId);
+  if (!id) return null;
+
+  params.push(id);
+  const p = `$${params.length}::bigint`;
+
+  const hasMappings = await tableExists(pool, "distributor_product_mappings");
+  const hasStocks = await tableExists(pool, "stocks");
+  const hasStorage = await tableExists(pool, "storage_locations");
+  const hasOrders = await tableExists(pool, "orders");
+  const hasOrderLines = await tableExists(pool, "order_lines");
+
+  const parts = [];
+
+  if (hasMappings) {
+    parts.push(`
+      EXISTS (
+        SELECT 1
+        FROM distributor_product_mappings m
+        WHERE m.product_id = p.id
+          AND m.distributor_id = ${p}
+          AND m.deleted_at IS NULL
+      )
+    `);
+  }
+
+  if (hasStocks && hasStorage) {
+    parts.push(`
+      EXISTS (
+        SELECT 1
+        FROM stocks st
+        INNER JOIN storage_locations sl ON sl.id = st.storage_location_id
+        WHERE st.product_id = p.id
+          AND st.deleted_at IS NULL
+          AND sl.owner_type = 'Distributor'
+          AND sl.owner_id = ${p}
+      )
+    `);
+  }
+
+  if (hasOrders && hasOrderLines) {
+    parts.push(`
+      EXISTS (
+        SELECT 1
+        FROM order_lines ol
+        INNER JOIN orders o ON o.id = ol.order_id
+        WHERE ol.product_id = p.id
+          AND ol.deleted_at IS NULL
+          AND o.deleted_at IS NULL
+          AND o.distributor_id = ${p}
+      )
+    `);
+  }
+
+  if (!parts.length) {
+    parts.push("FALSE");
+  }
+
+  return `pl.id IN (
+    SELECT DISTINCT p.product_line_id
+    FROM products p
+    WHERE p.deleted_at IS NULL
+      AND p.product_line_id IS NOT NULL
+      AND (${parts.join(" OR ")})
+  )`;
+}
+
 export async function fetchCatalog(pool, filters = {}) {
-  const brandId = parsePositiveInt(filters.brandId);
+  const distributorId = parsePositiveInt(
+    filters.distributorId ?? filters.distributor_id,
+  );
   const statusFilter = normalizeStatus(filters.status, null);
   const search = trimText(filters.search).toLowerCase();
 
   const params = [];
   const where = ["TRUE"];
 
-  if (brandId) {
-    params.push(brandId);
-    where.push(`pl.supplier_id = $${params.length}::bigint`);
-  }
+  /* Distributor scope applies to inventory metrics and aliases only — catalog lists all master rows. */
 
   if (statusFilter === "active") {
     where.push(
@@ -169,6 +239,12 @@ export async function fetchCatalog(pool, filters = {}) {
   const productIds = skuResult.rows.map((r) => Number(r.id));
   let aliasRows = [];
   if (productIds.length) {
+    const aliasParams = [productIds];
+    let aliasDistributorClause = "";
+    if (distributorId) {
+      aliasParams.push(distributorId);
+      aliasDistributorClause = `AND m.distributor_id = $${aliasParams.length}::bigint`;
+    }
     const aliasResult = await pool.query(
       `
       SELECT
@@ -187,9 +263,10 @@ export async function fetchCatalog(pool, filters = {}) {
         ON st.id = m.state_id AND st.deleted_at IS NULL
       WHERE m.deleted_at IS NULL
         AND m.product_id = ANY($1::bigint[])
+        ${aliasDistributorClause}
       ORDER BY d.distributor_name ASC, st.state_code ASC
       `,
-      [productIds],
+      aliasParams,
     );
     aliasRows = aliasResult.rows;
   }
@@ -201,11 +278,19 @@ export async function fetchCatalog(pool, filters = {}) {
     aliasesByProductId.get(pid).push(mapAliasRow(row));
   }
 
+  const inventoryByProductId = await loadInventoryMetricsMap(
+    pool,
+    distributorId,
+    productIds,
+  );
+
   const skusByLine = new Map();
   for (const row of skuResult.rows) {
     const lineId = Number(row.product_line_id);
     if (!skusByLine.has(lineId)) skusByLine.set(lineId, []);
-    skusByLine.get(lineId).push(mapSkuRow(row, aliasesByProductId));
+    skusByLine
+      .get(lineId)
+      .push(mapSkuRow(row, aliasesByProductId, inventoryByProductId));
   }
 
   const missingSupplierNames = productRows
@@ -758,8 +843,8 @@ export async function deleteAlias(pool, aliasId) {
   return { id: aliasId };
 }
 
-export async function exportCatalogRows(pool, brandId) {
-  const { products } = await fetchCatalog(pool, { brandId });
+export async function exportCatalogRows(pool, distributorId) {
+  const { products } = await fetchCatalog(pool, { distributorId });
   const rows = [];
   for (const p of products) {
     if (!p.skus.length) {
