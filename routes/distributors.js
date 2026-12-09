@@ -123,12 +123,28 @@ function groupByDistributor(rows) {
   }
 
   return [...map.values()]
-    .map(({ _latestTs, ...rest }) => rest)
+    .map(({ _latestTs, ...rest }) => finalizeDistributorStateCodes(rest))
     .sort((a, b) =>
       String(a.name || "").localeCompare(String(b.name || ""), undefined, {
         sensitivity: "base",
       }),
     );
+}
+
+function finalizeDistributorStateCodes(distributor) {
+  const codes = new Set(
+    (distributor.states || []).map((c) => String(c || "").trim().toUpperCase()).filter(Boolean),
+  );
+  for (const mapping of distributor.mappings || []) {
+    const code = String(mapping.code || "")
+      .trim()
+      .toUpperCase();
+    if (code) codes.add(code);
+  }
+  return {
+    ...distributor,
+    states: [...codes].sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" })),
+  };
 }
 
 const ALL_DISTRIBUTORS_SQL = `
@@ -161,11 +177,13 @@ function mergeDistributorCatalog(mappingRows, catalogRows) {
     });
   }
 
-  return [...byId.values()].sort((a, b) =>
-    String(a.name || "").localeCompare(String(b.name || ""), undefined, {
-      sensitivity: "base",
-    }),
-  );
+  return [...byId.values()]
+    .map((d) => finalizeDistributorStateCodes(d))
+    .sort((a, b) =>
+      String(a.name || "").localeCompare(String(b.name || ""), undefined, {
+        sensitivity: "base",
+      }),
+    );
 }
 
 function mapCreatedDistributor(row) {

@@ -12,6 +12,7 @@ import {
 } from "../lib/depletionUploadS3.js";
 import jwt from "jsonwebtoken";
 import { authMiddleware } from "../middleware/authMiddleware.js";
+import { normalizeReportTypeForDb } from "../lib/reportTypes.js";
 
 export const router = express.Router();
 const pool = getPool();
@@ -61,21 +62,44 @@ function authUserId(req) {
   return parsePositiveInt(decoded.userId) || parsePositiveInt(decoded.id);
 }
 
-const ALLOWED_REPORT_TYPES = new Set([
-  "DEPLETION",
-  "DISTRIBUTOR_INVENTORY",
-  "IMPORTER_INVENTORY",
-  "UNKNOWN",
-]);
+/** Multer sometimes omits text fields — also accept query string from the client. */
+function pickMultipartField(req, snake, camel) {
+  const fromBody = req.body?.[snake] ?? req.body?.[camel];
+  if (fromBody != null && String(fromBody).trim() !== "") {
+    return String(fromBody).trim();
+  }
+  const fromQuery = req.query?.[snake] ?? req.query?.[camel];
+  if (fromQuery != null && String(fromQuery).trim() !== "") {
+    return String(fromQuery).trim();
+  }
+  return "";
+}
 
-function normalizeReportType(raw) {
-  const text = String(raw ?? "DEPLETION")
+async function resolveDistributorStateMapping(pool, distributorId, stateCode) {
+  const stateWanted = String(stateCode || "")
     .trim()
-    .toUpperCase()
-    .replace(/\s+/g, "_");
-  if (text === "INVENTORY") return "DISTRIBUTOR_INVENTORY";
-  if (ALLOWED_REPORT_TYPES.has(text)) return text;
-  return null;
+    .toUpperCase();
+  const res = await pool.query(
+    `
+    SELECT
+      d.id,
+      d.distributor_code,
+      UPPER(TRIM(s.state_code)) AS state_code
+    FROM distributors d
+    INNER JOIN state_distributors sd
+      ON sd.distributor_id = d.id
+     AND sd.deleted_at IS NULL
+    INNER JOIN states s
+      ON s.id = sd.state_id
+     AND s.deleted_at IS NULL
+    WHERE d.id = $1::int
+      AND d.deleted_at IS NULL
+      AND UPPER(TRIM(s.state_code)) = $2
+    LIMIT 1
+    `,
+    [distributorId, stateWanted],
+  );
+  return res.rows[0] || null;
 }
 
 const FILE_IMPORTS_SKIP_AUTH =
@@ -84,6 +108,11 @@ const FILE_IMPORTS_TEST_MODE =
   String(process.env.FILE_IMPORTS_TEST_MODE || "").trim().toLowerCase() === "true";
 const FILE_IMPORTS_TEST_USER_ID =
   parsePositiveInt(process.env.FILE_IMPORTS_TEST_USER_ID) || 1;
+/** When false, imports are shown as Queued until a real parser/worker updates statuses. */
+const FILE_IMPORT_PROCESSING_ENABLED =
+  String(process.env.FILE_IMPORT_PROCESSING_ENABLED || "")
+    .trim()
+    .toLowerCase() === "true";
 
 async function loadUserRow(userId) {
   const res = await pool.query(
@@ -190,6 +219,144 @@ function fileImportAuth(req, res, next) {
   return authMiddleware(req, res, next);
 }
 
+function displayStatusFromImport(importStatus, queueStatus) {
+  const s = String(importStatus || "").trim().toUpperCase();
+  const q = String(queueStatus || "").trim().toUpperCase();
+  if (s === "FAILED" || q === "FAILED") {
+    return { display_status: "Failed", status_variant: "danger", progress: 0 };
+  }
+  if (!FILE_IMPORT_PROCESSING_ENABLED) {
+    return { display_status: "Queued", status_variant: "default", progress: 0 };
+  }
+  if (
+    s === "COMPLETED" ||
+    s === "COMPLETE" ||
+    s === "PUBLISHED" ||
+    q === "COMPLETED" ||
+    q === "DONE"
+  ) {
+    return { display_status: "Completed", status_variant: "success", progress: 100 };
+  }
+  if (
+    s === "PROCESSING" ||
+    s === "IN_PROGRESS" ||
+    q === "PROCESSING" ||
+    q === "IN_PROGRESS" ||
+    q === "RUNNING"
+  ) {
+    return { display_status: "Processing", status_variant: "info", progress: 50 };
+  }
+  return { display_status: "Queued", status_variant: "default", progress: 0 };
+}
+
+function reportTypeCategory(reportType) {
+  const label = String(reportType || "").trim();
+  if (!label) return "Depletion";
+  const upper = label.toUpperCase();
+  if (upper === "DISTRIBUTOR_INVENTORY" || upper === "IMPORTER_INVENTORY") {
+    return "Inventory";
+  }
+  if (/inventory/i.test(label) && !/depletion/i.test(label)) return "Inventory";
+  return "Depletion";
+}
+
+router.get("/", fileImportAuth, async (req, res) => {
+  const allowFallback = FILE_IMPORTS_SKIP_AUTH || FILE_IMPORTS_TEST_MODE;
+  const actor = await resolveFileImportUser(req, { allowFallback });
+  if (actor.error) {
+    return res.status(actor.status || 401).json({
+      success: false,
+      error: actor.error,
+    });
+  }
+
+  const limit = Math.min(
+    500,
+    Math.max(1, parsePositiveInt(req.query?.limit) || 200),
+  );
+
+  try {
+    const result = await pool.query(
+      `
+      SELECT
+        fi.id,
+        fi.file_name,
+        fi.state_code,
+        fi.report_type,
+        fi.status AS import_status,
+        fi.created_at,
+        d.distributor_name,
+        d.distributor_code,
+        q.queue_status
+      FROM file_imports fi
+      LEFT JOIN distributors d
+        ON d.id = fi.distributor_id
+       AND d.deleted_at IS NULL
+      LEFT JOIN LATERAL (
+        SELECT fq.status AS queue_status
+        FROM file_import_queue fq
+        WHERE fq.file_import_id = fi.id
+        ORDER BY fq.id DESC
+        LIMIT 1
+      ) q ON TRUE
+      ORDER BY fi.created_at DESC, fi.id DESC
+      LIMIT $1::int
+      `,
+      [limit],
+    );
+
+    const counts = {
+      total: 0,
+      queued: 0,
+      processing: 0,
+      completed: 0,
+      failed: 0,
+    };
+
+    const imports = result.rows.map((row) => {
+      const meta = displayStatusFromImport(row.import_status, row.queue_status);
+      counts.total += 1;
+      const bucket = meta.display_status.toLowerCase();
+      if (bucket in counts) counts[bucket] += 1;
+
+      const distName = String(row.distributor_name || "").trim();
+      const distCode = String(row.distributor_code || "").trim();
+
+      return {
+        id: Number(row.id),
+        import_code: `IMP-${row.id}`,
+        file_name: row.file_name,
+        state_code: row.state_code,
+        report_type: row.report_type,
+        report_type_category: reportTypeCategory(row.report_type),
+        import_status: row.import_status,
+        queue_status: row.queue_status,
+        display_status: meta.display_status,
+        status_variant: meta.status_variant,
+        progress: meta.progress,
+        distributor_name: distName || distCode || null,
+        distributor_code: distCode || null,
+        created_at: row.created_at,
+      };
+    });
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        imports,
+        stats: counts,
+        processing_pipeline_enabled: FILE_IMPORT_PROCESSING_ENABLED,
+      },
+    });
+  } catch (err) {
+    console.error("GET /api/file-imports:", err);
+    return res.status(500).json({
+      success: false,
+      error: err?.message || "Failed to load file imports",
+    });
+  }
+});
+
 router.post("/", fileImportAuth, upload.single("file"), async (req, res) => {
   const allowFallback = FILE_IMPORTS_SKIP_AUTH || FILE_IMPORTS_TEST_MODE;
   const actor = await resolveFileImportUser(req, { allowFallback });
@@ -201,18 +368,19 @@ router.post("/", fileImportAuth, upload.single("file"), async (req, res) => {
   }
   const { userId, user } = actor;
 
-  const distributorId = parsePositiveInt(req.body?.distributor_id ?? req.body?.distributorId);
-  const stateCode = String(req.body?.state_code ?? req.body?.stateCode ?? "")
-    .trim()
+  const distributorId = parsePositiveInt(
+    pickMultipartField(req, "distributor_id", "distributorId"),
+  );
+  const stateCode = pickMultipartField(req, "state_code", "stateCode")
     .toUpperCase();
-  const reportType = normalizeReportType(
-    req.body?.report_type ?? req.body?.reportType ?? "DEPLETION",
+  const reportType = normalizeReportTypeForDb(
+    pickMultipartField(req, "report_type", "reportType") || "DEPLETION",
   );
   if (!reportType) {
     return res.status(400).json({
       success: false,
       error:
-        "report_type must be one of: DEPLETION, DISTRIBUTOR_INVENTORY, IMPORTER_INVENTORY, UNKNOWN",
+        "report_type is not recognized. Choose a report type from the upload screen.",
     });
   }
   const priority = parsePositiveInt(req.body?.priority) || 3;
@@ -239,15 +407,18 @@ router.post("/", fileImportAuth, upload.single("file"), async (req, res) => {
   }
 
   let distributorCode = null;
+  let storageStateCode = stateCode;
   if (!FILE_IMPORTS_TEST_MODE) {
-    const distCheck = await pool.query(
-      `SELECT id, distributor_code FROM distributors WHERE id = $1::int AND deleted_at IS NULL LIMIT 1`,
-      [distributorId],
-    );
-    if (!distCheck.rows.length) {
-      return res.status(404).json({ success: false, error: "Distributor not found" });
+    const mapping = await resolveDistributorStateMapping(pool, distributorId, stateCode);
+    if (!mapping) {
+      return res.status(400).json({
+        success: false,
+        error:
+          "Selected state is not mapped to this distributor. Choose a valid pair or update Distributor Master.",
+      });
     }
-    distributorCode = distCheck.rows[0].distributor_code ?? null;
+    distributorCode = mapping.distributor_code ?? null;
+    storageStateCode = mapping.state_code ?? stateCode;
   }
 
   if (FILE_IMPORTS_TEST_MODE) {
@@ -260,7 +431,7 @@ router.post("/", fileImportAuth, upload.single("file"), async (req, res) => {
         status: "QUEUED",
         queue_status: "PENDING",
         distributor_id: distributorId,
-        state_code: stateCode,
+        state_code: storageStateCode,
         file_name: originalName,
         report_type: reportType,
         s3_bucket: null,
@@ -294,18 +465,16 @@ router.post("/", fileImportAuth, upload.single("file"), async (req, res) => {
         ($1::int, $2, $3, $4, 'APP', $5::int, 'QUEUED', $5::int)
       RETURNING id, status, created_at
       `,
-      [distributorId, stateCode, originalName, reportType, userId],
+      [distributorId, storageStateCode, originalName, reportType, userId],
     );
     const fileImportId = importRes.rows[0].id;
     const uploadUuid = randomUUID();
-    const uploadedAt = importRes.rows[0].created_at
-      ? new Date(importRes.rows[0].created_at)
-      : new Date();
+    const uploadedAt = new Date();
 
     s3Key = buildDepletionObjectKey({
       fileImportId,
       distributorCode,
-      stateCode,
+      stateCode: storageStateCode,
       fileName: originalName,
       uploadedAt,
       uploadUuid,
@@ -387,7 +556,8 @@ router.post("/", fileImportAuth, upload.single("file"), async (req, res) => {
         status: importRes.rows[0]?.status ?? "QUEUED",
         queue_status: queueRes.rows[0]?.status ?? "PENDING",
         distributor_id: distributorId,
-        state_code: stateCode,
+        distributor_code: distributorCode,
+        state_code: storageStateCode,
         file_name: originalName,
         report_type: reportType,
         s3_bucket: s3Result.bucket,
