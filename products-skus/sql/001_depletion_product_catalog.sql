@@ -56,6 +56,24 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_product_lines_supplier_alpha
   ON public.product_lines (supplier_id, LOWER(BTRIM(alpha_id)))
   WHERE alpha_id IS NOT NULL AND BTRIM(alpha_id) <> '';
 
+-- Helmsman: product_lines belong to suppliers (brand workspace)
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1
+    FROM information_schema.tables
+    WHERE table_schema = 'public' AND table_name = 'suppliers'
+  ) THEN
+    ALTER TABLE public.product_lines
+      DROP CONSTRAINT IF EXISTS product_lines_supplier_id_fkey;
+    ALTER TABLE public.product_lines
+      ADD CONSTRAINT product_lines_supplier_id_fkey
+      FOREIGN KEY (supplier_id) REFERENCES public.suppliers (id);
+  END IF;
+EXCEPTION
+  WHEN duplicate_object THEN NULL;
+END $$;
+
 -- ===========================================================================
 -- products  (55 columns — Helmsman Items / sellable SKU)
 -- ===========================================================================

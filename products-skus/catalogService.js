@@ -1,4 +1,8 @@
-import { assertBrandExists } from "./brandMeta.js";
+import {
+  loadSupplierNameMap,
+  resolveSupplierId,
+  tableExists,
+} from "./brandMeta.js";
 import {
   parsePositiveInt,
   normalizeStatus,
@@ -71,15 +75,6 @@ function mapProductRow(row, skusByLine) {
   };
 }
 
-async function loadBrandNameMap(pool, supplierIds) {
-  const { listBrands } = await import("./brandMeta.js");
-  const brands = await listBrands(pool);
-  const map = new Map(brands.map((b) => [b.id, b.name]));
-  for (const id of supplierIds) {
-    if (!map.has(id)) map.set(id, `Brand #${id}`);
-  }
-  return map;
-}
 
 export async function fetchCatalog(pool, filters = {}) {
   const brandId = parsePositiveInt(filters.brandId);
@@ -104,6 +99,14 @@ export async function fetchCatalog(pool, filters = {}) {
     );
   }
 
+  const hasSuppliers = await tableExists(pool, "suppliers");
+  const supplierJoin = hasSuppliers
+    ? `LEFT JOIN suppliers s ON s.id = pl.supplier_id AND s.deleted_at IS NULL`
+    : "";
+  const supplierNameSql = hasSuppliers
+    ? `, COALESCE(NULLIF(BTRIM(s.name), ''), '') AS supplier_name`
+    : `, ''::text AS supplier_name`;
+
   const productSql = `
     SELECT
       pl.id,
@@ -112,7 +115,9 @@ export async function fetchCatalog(pool, filters = {}) {
       pl.alpha_id,
       pl.description,
       pl.status
+      ${supplierNameSql}
     FROM product_lines pl
+    ${supplierJoin}
     WHERE ${where.join(" AND ")}
     ORDER BY pl.name ASC NULLS LAST, pl.id ASC
   `;
@@ -203,16 +208,19 @@ export async function fetchCatalog(pool, filters = {}) {
     skusByLine.get(lineId).push(mapSkuRow(row, aliasesByProductId));
   }
 
-  const brandNameById = await loadBrandNameMap(
-    pool,
-    [...new Set(productRows.map((r) => Number(r.supplier_id)))],
-  );
+  const missingSupplierNames = productRows
+    .filter((r) => !String(r.supplier_name || "").trim())
+    .map((r) => Number(r.supplier_id));
+  const brandNameById = await loadSupplierNameMap(pool, missingSupplierNames);
 
   let products = productRows.map((row) =>
     mapProductRow(
       {
         ...row,
-        brand_name: brandNameById.get(Number(row.supplier_id)) || "",
+        brand_name:
+          String(row.supplier_name || "").trim() ||
+          brandNameById.get(Number(row.supplier_id)) ||
+          "",
       },
       skusByLine,
     ),
@@ -279,7 +287,7 @@ export async function createProduct(pool, body) {
     throw err;
   }
 
-  await assertBrandExists(pool, brandId);
+  const supplierId = await resolveSupplierId(pool, brandId);
 
   const dup = await pool.query(
     `
@@ -288,7 +296,7 @@ export async function createProduct(pool, body) {
       AND LOWER(BTRIM(alpha_id)) = LOWER(BTRIM($2))
     LIMIT 1
     `,
-    [brandId, productCode],
+    [supplierId, productCode],
   );
   if (dup.rows.length) {
     const err = new Error("Product code already exists for this brand");
@@ -304,7 +312,7 @@ export async function createProduct(pool, body) {
     VALUES ($1, $2, $3, $4, $5, NOW(), NOW())
     RETURNING id
     `,
-    [brandId, name, productCode, category, lineStatus],
+    [supplierId, name, productCode, category, lineStatus],
   );
 
   return fetchProductById(pool, Number(insert.rows[0].id));
@@ -315,6 +323,7 @@ export async function updateProduct(pool, productId, body) {
   const brandId =
     parsePositiveInt(body.brandId ?? body.brand_id) ||
     Number(existing.supplier_id);
+  const supplierId = await resolveSupplierId(pool, brandId);
   const name = trimText(body.name) || existing.name;
   const productCode =
     trimText(body.code ?? body.product_code) || existing.alpha_id;
@@ -327,8 +336,6 @@ export async function updateProduct(pool, productId, body) {
       ? lineStatusToDb(body.status)
       : existing.status;
 
-  await assertBrandExists(pool, brandId);
-
   const dup = await pool.query(
     `
     SELECT id FROM product_lines
@@ -337,7 +344,7 @@ export async function updateProduct(pool, productId, body) {
       AND id <> $3::bigint
     LIMIT 1
     `,
-    [brandId, productCode, productId],
+    [supplierId, productCode, productId],
   );
   if (dup.rows.length) {
     const err = new Error("Product code already exists for this brand");
@@ -356,7 +363,7 @@ export async function updateProduct(pool, productId, body) {
         updated_at = NOW()
     WHERE id = $1::bigint
     `,
-    [productId, brandId, name, productCode, category, lineStatus],
+    [productId, supplierId, name, productCode, category, lineStatus],
   );
 
   return fetchProductById(pool, productId);
@@ -813,7 +820,7 @@ function parseCsv(text) {
 }
 
 export async function importCatalogCsv(pool, brandId, csvText, userId) {
-  await assertBrandExists(pool, brandId);
+  const supplierId = await resolveSupplierId(pool, brandId);
   const rows = parseCsv(String(csvText || ""));
   if (!rows.length) {
     const err = new Error("CSV file is empty");
@@ -872,7 +879,7 @@ export async function importCatalogCsv(pool, brandId, csvText, userId) {
           AND LOWER(BTRIM(alpha_id)) = LOWER(BTRIM($2))
         LIMIT 1
         `,
-        [brandId, val("code")],
+        [supplierId, val("code")],
       );
 
       if (!line.rows.length) {
@@ -884,7 +891,7 @@ export async function importCatalogCsv(pool, brandId, csvText, userId) {
           VALUES ($1, $2, $3, $4, 'Active', NOW(), NOW())
           RETURNING id
           `,
-          [brandId, val("name"), val("code"), val("category") || "Other"],
+          [supplierId, val("name"), val("code"), val("category") || "Other"],
         );
         line = created;
       }
