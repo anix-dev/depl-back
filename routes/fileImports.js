@@ -21,6 +21,10 @@ import {
   mapStagingRowToReviewRecord,
 } from "../lib/fileImportReview.js";
 import {
+  buildReconciliationPayload,
+  rematchImportStaging,
+} from "../lib/fileImportMatching.js";
+import {
   invokeParserLambda,
   isParserLambdaConfigured,
 } from "../lib/parserLambda.js";
@@ -777,6 +781,90 @@ router.get("/:importId/processing-status", fileImportAuth, async (req, res) => {
     return res.status(500).json({
       success: false,
       error: err?.message || "Failed to load processing status",
+    });
+  }
+});
+
+/**
+ * Reconciliation issues from staging + live catalog match
+ * (Brand → brands, Product/SKU → products, alias → distributor_product_mappings).
+ */
+router.get("/:importId/reconciliation", fileImportAuth, async (req, res) => {
+  const allowFallback = FILE_IMPORTS_SKIP_AUTH || FILE_IMPORTS_TEST_MODE;
+  const actor = await resolveFileImportUser(req, { allowFallback });
+  if (actor.error) {
+    return res.status(actor.status || 401).json({
+      success: false,
+      error: actor.error,
+    });
+  }
+
+  const importId = parseImportIdParam(req.params.importId);
+  if (!importId) {
+    return res.status(400).json({ success: false, error: "Invalid import id" });
+  }
+
+  try {
+    const importRow = await loadFileImportById(pool, importId);
+    if (!importRow) {
+      return res.status(404).json({ success: false, error: "Import not found" });
+    }
+
+    const rematch = await rematchImportStaging(pool, importId, { persist: true });
+    if (!rematch.runId) {
+      return res.status(200).json({
+        success: true,
+        data: {
+          import_id: importId,
+          run_id: null,
+          message: "Parser has not produced staging rows yet.",
+          ...buildReconciliationPayload([], {}),
+        },
+      });
+    }
+
+    const runRes = await pool.query(
+      `
+      SELECT outcome, source_rows, data_rows, staging_rows, status
+      FROM file_import_runs WHERE id = $1::bigint
+      `,
+      [rematch.runId],
+    );
+    const payload = buildReconciliationPayload(rematch.rows, runRes.rows[0] || {});
+    const meta = displayStatusFromImport({
+      importStatus: importRow.import_status,
+      queueStatus: importRow.queue_status,
+      runStatus: importRow.run_status,
+      outcome: importRow.outcome || runRes.rows[0]?.outcome,
+      progressPercent: importRow.progress_percent,
+      currentStage: importRow.current_stage,
+    });
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        import_id: importId,
+        run_id: rematch.runId,
+        file_name: importRow.file_name,
+        display_status: meta.display_status,
+        status_variant:
+          payload.counts.total > 0 ? "warning" : meta.status_variant,
+        distributor_name: importRow.distributor_name,
+        distributor_code: importRow.distributor_code,
+        state_code: importRow.state_code,
+        glossary: {
+          brand: "brands table (also product_lines.supplier_id)",
+          product_sku: "products table (sellable SKU / product)",
+          distributor_alias: "distributor_product_mappings by distributor + state",
+        },
+        ...payload,
+      },
+    });
+  } catch (err) {
+    console.error("GET /api/file-imports/:id/reconciliation:", err);
+    return res.status(500).json({
+      success: false,
+      error: err?.message || "Failed to load reconciliation",
     });
   }
 });
