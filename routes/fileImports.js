@@ -4,12 +4,18 @@ import multer from "multer";
 import { getPool } from "../db.js";
 import {
   buildDepletionObjectKey,
+  buildPublicObjectUrl,
   contentTypeForFileName,
+  createDepletionFileViewUrl,
   fileExtensionFromName,
+  getDepletionFileFromS3,
   putDepletionFileToS3,
+  S3_REGION,
+  USE_PUBLIC_ACL,
   validateDepletionUploadFile,
   sanitizeFileName,
 } from "../lib/depletionUploadS3.js";
+import { parseUploadPreview } from "../lib/fileImportPreview.js";
 import jwt from "jsonwebtoken";
 import { authMiddleware } from "../middleware/authMiddleware.js";
 import { normalizeReportTypeForDb } from "../lib/reportTypes.js";
@@ -249,6 +255,83 @@ function displayStatusFromImport(importStatus, queueStatus) {
   return { display_status: "Queued", status_variant: "default", progress: 0 };
 }
 
+function parseImportIdParam(raw) {
+  const text = String(raw || "").trim();
+  const match = text.match(/^IMP-(\d+)$/i);
+  if (match) return parsePositiveInt(match[1]);
+  return parsePositiveInt(text);
+}
+
+function formatFileSize(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+async function loadFileImportById(pool, importId) {
+  const result = await pool.query(
+    `
+    SELECT
+      fi.id,
+      fi.file_name,
+      fi.state_code,
+      fi.report_type,
+      fi.status AS import_status,
+      fi.created_at,
+      fi.distributor_id,
+      d.distributor_name,
+      d.distributor_code,
+      det.file_extension,
+      det.mime_type,
+      det.file_size_bytes,
+      det.s3_bucket,
+      det.s3_object_key,
+      q.queue_status
+    FROM file_imports fi
+    LEFT JOIN distributors d
+      ON d.id = fi.distributor_id
+     AND d.deleted_at IS NULL
+    LEFT JOIN file_import_details det
+      ON det.file_import_id = fi.id
+    LEFT JOIN LATERAL (
+      SELECT fq.status AS queue_status
+      FROM file_import_queue fq
+      WHERE fq.file_import_id = fi.id
+      ORDER BY fq.id DESC
+      LIMIT 1
+    ) q ON TRUE
+    WHERE fi.id = $1::bigint
+    LIMIT 1
+    `,
+    [importId],
+  );
+  return result.rows[0] || null;
+}
+
+async function resolveFileViewUrl(row) {
+  const bucket = row?.s3_bucket;
+  const key = row?.s3_object_key;
+  const fileName = row?.file_name;
+  if (!bucket || !key) return null;
+
+  if (USE_PUBLIC_ACL) {
+    return buildPublicObjectUrl(bucket, S3_REGION, key);
+  }
+
+  try {
+    return await createDepletionFileViewUrl({
+      bucket,
+      key,
+      fileName,
+    });
+  } catch (err) {
+    console.error("file-imports presign:", err);
+    return buildPublicObjectUrl(bucket, S3_REGION, key);
+  }
+}
+
 function reportTypeCategory(reportType) {
   const label = String(reportType || "").trim();
   if (!label) return "Depletion";
@@ -353,6 +436,127 @@ router.get("/", fileImportAuth, async (req, res) => {
     return res.status(500).json({
       success: false,
       error: err?.message || "Failed to load file imports",
+    });
+  }
+});
+
+router.get("/:importId/preview-rows", fileImportAuth, async (req, res) => {
+  const allowFallback = FILE_IMPORTS_SKIP_AUTH || FILE_IMPORTS_TEST_MODE;
+  const actor = await resolveFileImportUser(req, { allowFallback });
+  if (actor.error) {
+    return res.status(actor.status || 401).json({
+      success: false,
+      error: actor.error,
+    });
+  }
+
+  const importId = parseImportIdParam(req.params.importId);
+  if (!importId) {
+    return res.status(400).json({ success: false, error: "Invalid import id" });
+  }
+
+  const limit = Math.min(
+    2000,
+    Math.max(1, parsePositiveInt(req.query?.limit) || 500),
+  );
+
+  try {
+    const row = await loadFileImportById(pool, importId);
+    if (!row) {
+      return res.status(404).json({ success: false, error: "Import not found" });
+    }
+    if (!row.s3_bucket || !row.s3_object_key) {
+      return res.status(404).json({
+        success: false,
+        error: "Uploaded file is not available for preview yet.",
+      });
+    }
+
+    const s3Object = await getDepletionFileFromS3({
+      bucket: row.s3_bucket,
+      key: row.s3_object_key,
+    });
+    const buffer = Buffer.isBuffer(s3Object.body)
+      ? s3Object.body
+      : Buffer.from(s3Object.body);
+
+    const preview = await parseUploadPreview(buffer, row.file_name, { limit });
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        import_id: importId,
+        file_name: row.file_name,
+        ...preview,
+      },
+    });
+  } catch (err) {
+    console.error("GET /api/file-imports/:id/preview-rows:", err);
+    return res.status(500).json({
+      success: false,
+      error: err?.message || "Failed to load import preview",
+    });
+  }
+});
+
+router.get("/:importId", fileImportAuth, async (req, res) => {
+  const allowFallback = FILE_IMPORTS_SKIP_AUTH || FILE_IMPORTS_TEST_MODE;
+  const actor = await resolveFileImportUser(req, { allowFallback });
+  if (actor.error) {
+    return res.status(actor.status || 401).json({
+      success: false,
+      error: actor.error,
+    });
+  }
+
+  const importId = parseImportIdParam(req.params.importId);
+  if (!importId) {
+    return res.status(400).json({ success: false, error: "Invalid import id" });
+  }
+
+  try {
+    const row = await loadFileImportById(pool, importId);
+    if (!row) {
+      return res.status(404).json({ success: false, error: "Import not found" });
+    }
+
+    const meta = displayStatusFromImport(row.import_status, row.queue_status);
+    const fileViewUrl = await resolveFileViewUrl(row);
+    const distName = String(row.distributor_name || "").trim();
+    const distCode = String(row.distributor_code || "").trim();
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        id: Number(row.id),
+        import_code: `IMP-${row.id}`,
+        file_name: row.file_name,
+        state_code: row.state_code,
+        report_type: row.report_type,
+        report_type_category: reportTypeCategory(row.report_type),
+        import_status: row.import_status,
+        queue_status: row.queue_status,
+        display_status: meta.display_status,
+        status_variant: meta.status_variant,
+        progress: meta.progress,
+        distributor_id: row.distributor_id,
+        distributor_name: distName || distCode || null,
+        distributor_code: distCode || null,
+        created_at: row.created_at,
+        file_extension: row.file_extension || fileExtensionFromName(row.file_name),
+        mime_type: row.mime_type || contentTypeForFileName(row.file_name),
+        file_size_bytes: row.file_size_bytes != null ? Number(row.file_size_bytes) : null,
+        file_size_label: formatFileSize(row.file_size_bytes),
+        file_view_url: fileViewUrl,
+        s3_bucket: row.s3_bucket || null,
+        s3_object_key: row.s3_object_key || null,
+      },
+    });
+  } catch (err) {
+    console.error("GET /api/file-imports/:id:", err);
+    return res.status(500).json({
+      success: false,
+      error: err?.message || "Failed to load file import",
     });
   }
 });
