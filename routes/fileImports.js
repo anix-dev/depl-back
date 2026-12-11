@@ -16,6 +16,14 @@ import {
   sanitizeFileName,
 } from "../lib/depletionUploadS3.js";
 import { parseUploadPreview } from "../lib/fileImportPreview.js";
+import {
+  buildReviewSummaryFromRecords,
+  mapStagingRowToReviewRecord,
+} from "../lib/fileImportReview.js";
+import {
+  invokeParserLambda,
+  isParserLambdaConfigured,
+} from "../lib/parserLambda.js";
 import jwt from "jsonwebtoken";
 import { authMiddleware } from "../middleware/authMiddleware.js";
 import { normalizeReportTypeForDb } from "../lib/reportTypes.js";
@@ -114,11 +122,28 @@ const FILE_IMPORTS_TEST_MODE =
   String(process.env.FILE_IMPORTS_TEST_MODE || "").trim().toLowerCase() === "true";
 const FILE_IMPORTS_TEST_USER_ID =
   parsePositiveInt(process.env.FILE_IMPORTS_TEST_USER_ID) || 1;
-/** When false, imports are shown as Queued until a real parser/worker updates statuses. */
-const FILE_IMPORT_PROCESSING_ENABLED =
-  String(process.env.FILE_IMPORT_PROCESSING_ENABLED || "")
+/**
+ * When false, list/detail hide real parser progress (legacy stub).
+ * Defaults to true when PARSER_LAMBDA_NAME / PARSER_LAMBDA_FUNCTION_NAME is set.
+ */
+const FILE_IMPORT_PROCESSING_ENABLED = (() => {
+  const raw = String(process.env.FILE_IMPORT_PROCESSING_ENABLED || "")
     .trim()
-    .toLowerCase() === "true";
+    .toLowerCase();
+  if (raw === "true") return true;
+  if (raw === "false") return false;
+  return isParserLambdaConfigured();
+})();
+
+/** Human-readable stage label for UI. */
+function formatStageLabel(stage) {
+  const raw = String(stage || "").trim();
+  if (!raw) return null;
+  return raw
+    .replace(/_/g, " ")
+    .toLowerCase()
+    .replace(/\b\w/g, (c) => c.toUpperCase());
+}
 
 async function loadUserRow(userId) {
   const res = await pool.query(
@@ -225,34 +250,120 @@ function fileImportAuth(req, res, next) {
   return authMiddleware(req, res, next);
 }
 
-function displayStatusFromImport(importStatus, queueStatus) {
+/**
+ * Map DB import/queue/run fields → frontend display labels:
+ * Queued / Processing / Ready for review / Needs review / Blocked / Failed
+ */
+function displayStatusFromImport({
+  importStatus,
+  queueStatus,
+  runStatus,
+  outcome,
+  progressPercent,
+  currentStage,
+} = {}) {
   const s = String(importStatus || "").trim().toUpperCase();
   const q = String(queueStatus || "").trim().toUpperCase();
-  if (s === "FAILED" || q === "FAILED") {
-    return { display_status: "Failed", status_variant: "danger", progress: 0 };
-  }
+  const r = String(runStatus || "").trim().toUpperCase();
+  const o = String(outcome || "").trim().toUpperCase();
+  const pctRaw = Number(progressPercent);
+  const pct = Number.isFinite(pctRaw)
+    ? Math.max(0, Math.min(100, Math.round(pctRaw)))
+    : null;
+  const stage = formatStageLabel(currentStage);
+
   if (!FILE_IMPORT_PROCESSING_ENABLED) {
-    return { display_status: "Queued", status_variant: "default", progress: 0 };
+    return {
+      display_status: "Queued",
+      status_variant: "default",
+      progress: 0,
+      current_stage: stage,
+    };
   }
+
+  if (s === "FAILED" || q === "FAILED" || r === "FAILED") {
+    return {
+      display_status: "Failed",
+      status_variant: "danger",
+      progress: pct ?? 0,
+      current_stage: stage,
+    };
+  }
+
+  if (o === "BLOCKED") {
+    return {
+      display_status: "Blocked",
+      status_variant: "danger",
+      progress: pct ?? 100,
+      current_stage: stage,
+    };
+  }
+  if (o === "REVIEW_REQUIRED") {
+    return {
+      display_status: "Needs review",
+      status_variant: "warning",
+      progress: pct ?? 100,
+      current_stage: stage,
+    };
+  }
+  if (o === "READY_FOR_REVIEW") {
+    return {
+      display_status: "Ready for review",
+      status_variant: "success",
+      progress: pct ?? 100,
+      current_stage: stage,
+    };
+  }
+
   if (
     s === "COMPLETED" ||
     s === "COMPLETE" ||
     s === "PUBLISHED" ||
     q === "COMPLETED" ||
-    q === "DONE"
+    q === "DONE" ||
+    r === "COMPLETED"
   ) {
-    return { display_status: "Completed", status_variant: "success", progress: 100 };
+    return {
+      display_status: "Ready for review",
+      status_variant: "success",
+      progress: pct ?? 100,
+      current_stage: stage,
+    };
   }
+
   if (
     s === "PROCESSING" ||
     s === "IN_PROGRESS" ||
     q === "PROCESSING" ||
     q === "IN_PROGRESS" ||
-    q === "RUNNING"
+    q === "RUNNING" ||
+    r === "RUNNING"
   ) {
-    return { display_status: "Processing", status_variant: "info", progress: 50 };
+    return {
+      display_status: "Processing",
+      status_variant: "info",
+      progress: pct ?? 50,
+      current_stage: stage,
+    };
   }
-  return { display_status: "Queued", status_variant: "default", progress: 0 };
+
+  return {
+    display_status: "Queued",
+    status_variant: "default",
+    progress: pct ?? 0,
+    current_stage: stage || "Queued",
+  };
+}
+
+function isTerminalDisplayStatus(displayStatus) {
+  const s = String(displayStatus || "").trim().toLowerCase();
+  return (
+    s === "ready for review" ||
+    s === "needs review" ||
+    s === "blocked" ||
+    s === "failed" ||
+    s === "completed"
+  );
 }
 
 function parseImportIdParam(raw) {
@@ -288,7 +399,17 @@ async function loadFileImportById(pool, importId) {
       det.file_size_bytes,
       det.s3_bucket,
       det.s3_object_key,
-      q.queue_status
+      q.queue_id,
+      q.queue_status,
+      q.attempt_count,
+      q.last_error AS queue_last_error,
+      r.run_id,
+      r.run_status,
+      r.current_stage,
+      r.stage_status,
+      r.progress_percent,
+      r.outcome,
+      r.stage_timestamps
     FROM file_imports fi
     LEFT JOIN distributors d
       ON d.id = fi.distributor_id
@@ -296,12 +417,92 @@ async function loadFileImportById(pool, importId) {
     LEFT JOIN file_import_details det
       ON det.file_import_id = fi.id
     LEFT JOIN LATERAL (
-      SELECT fq.status AS queue_status
+      SELECT
+        fq.id AS queue_id,
+        fq.status AS queue_status,
+        fq.attempt_count,
+        fq.last_error
       FROM file_import_queue fq
       WHERE fq.file_import_id = fi.id
       ORDER BY fq.id DESC
       LIMIT 1
     ) q ON TRUE
+    LEFT JOIN LATERAL (
+      SELECT
+        fr.id AS run_id,
+        fr.status AS run_status,
+        fr.current_stage,
+        fr.stage_status,
+        fr.progress_percent,
+        fr.outcome,
+        fr.stage_timestamps
+      FROM file_import_runs fr
+      WHERE fr.file_import_id = fi.id
+      ORDER BY fr.id DESC
+      LIMIT 1
+    ) r ON TRUE
+    WHERE fi.id = $1::bigint
+    LIMIT 1
+    `,
+    [importId],
+  );
+  return result.rows[0] || null;
+}
+
+async function loadProcessingStatus(pool, importId) {
+  const result = await pool.query(
+    `
+    SELECT
+      fi.id AS file_import_id,
+      fi.file_name,
+      fi.status AS import_status,
+      fi.created_at,
+      q.id AS queue_id,
+      q.status AS queue_status,
+      q.priority,
+      q.attempt_count,
+      q.max_attempts,
+      q.next_attempt_at,
+      q.last_error,
+      q.started_at AS queue_started_at,
+      q.completed_at AS queue_completed_at,
+      r.id AS run_id,
+      r.attempt_no,
+      r.parser_version,
+      r.worker_id,
+      r.status AS run_status,
+      r.current_stage,
+      r.stage_status,
+      r.progress_percent,
+      r.stage_timestamps,
+      r.outcome,
+      r.source_rows,
+      r.data_rows,
+      r.excluded_rows,
+      r.staging_rows,
+      r.warning_count,
+      r.blocking_error_count,
+      r.warnings,
+      r.error_code,
+      r.error_message,
+      r.result_summary,
+      r.started_at AS run_started_at,
+      r.completed_at AS run_completed_at
+    FROM file_imports fi
+    LEFT JOIN LATERAL (
+      SELECT *
+      FROM file_import_queue fq
+      WHERE fq.file_import_id = fi.id
+      ORDER BY fq.id DESC
+      LIMIT 1
+    ) q ON TRUE
+    LEFT JOIN LATERAL (
+      SELECT *
+      FROM file_import_runs fr
+      WHERE fr.file_import_id = fi.id
+      ORDER BY fr.id DESC
+      LIMIT 1
+    ) r ON TRUE
     WHERE fi.id = $1::bigint
     LIMIT 1
     `,
@@ -370,18 +571,38 @@ router.get("/", fileImportAuth, async (req, res) => {
         fi.created_at,
         d.distributor_name,
         d.distributor_code,
-        q.queue_status
+        q.queue_id,
+        q.queue_status,
+        r.run_status,
+        r.current_stage,
+        r.progress_percent,
+        r.outcome,
+        r.warning_count,
+        r.blocking_error_count
       FROM file_imports fi
       LEFT JOIN distributors d
         ON d.id = fi.distributor_id
        AND d.deleted_at IS NULL
       LEFT JOIN LATERAL (
-        SELECT fq.status AS queue_status
+        SELECT fq.id AS queue_id, fq.status AS queue_status
         FROM file_import_queue fq
         WHERE fq.file_import_id = fi.id
         ORDER BY fq.id DESC
         LIMIT 1
       ) q ON TRUE
+      LEFT JOIN LATERAL (
+        SELECT
+          fr.status AS run_status,
+          fr.current_stage,
+          fr.progress_percent,
+          fr.outcome,
+          fr.warning_count,
+          fr.blocking_error_count
+        FROM file_import_runs fr
+        WHERE fr.file_import_id = fi.id
+        ORDER BY fr.id DESC
+        LIMIT 1
+      ) r ON TRUE
       ORDER BY fi.created_at DESC, fi.id DESC
       LIMIT $1::int
       `,
@@ -397,10 +618,26 @@ router.get("/", fileImportAuth, async (req, res) => {
     };
 
     const imports = result.rows.map((row) => {
-      const meta = displayStatusFromImport(row.import_status, row.queue_status);
+      const meta = displayStatusFromImport({
+        importStatus: row.import_status,
+        queueStatus: row.queue_status,
+        runStatus: row.run_status,
+        outcome: row.outcome,
+        progressPercent: row.progress_percent,
+        currentStage: row.current_stage,
+      });
       counts.total += 1;
-      const bucket = meta.display_status.toLowerCase();
-      if (bucket in counts) counts[bucket] += 1;
+      const label = String(meta.display_status || "").toLowerCase();
+      if (label === "queued") counts.queued += 1;
+      else if (label === "processing") counts.processing += 1;
+      else if (label === "failed" || label === "blocked") counts.failed += 1;
+      else if (
+        label === "ready for review" ||
+        label === "needs review" ||
+        label === "completed"
+      ) {
+        counts.completed += 1;
+      }
 
       const distName = String(row.distributor_name || "").trim();
       const distCode = String(row.distributor_code || "").trim();
@@ -413,10 +650,21 @@ router.get("/", fileImportAuth, async (req, res) => {
         report_type: row.report_type,
         report_type_category: reportTypeCategory(row.report_type),
         import_status: row.import_status,
+        queue_id: row.queue_id != null ? Number(row.queue_id) : null,
         queue_status: row.queue_status,
+        run_status: row.run_status || null,
+        outcome: row.outcome || null,
+        current_stage: meta.current_stage,
         display_status: meta.display_status,
         status_variant: meta.status_variant,
         progress: meta.progress,
+        is_terminal: isTerminalDisplayStatus(meta.display_status),
+        warning_count:
+          row.warning_count != null ? Number(row.warning_count) : null,
+        blocking_error_count:
+          row.blocking_error_count != null
+            ? Number(row.blocking_error_count)
+            : null,
         distributor_name: distName || distCode || null,
         distributor_code: distCode || null,
         created_at: row.created_at,
@@ -429,6 +677,7 @@ router.get("/", fileImportAuth, async (req, res) => {
         imports,
         stats: counts,
         processing_pipeline_enabled: FILE_IMPORT_PROCESSING_ENABLED,
+        parser_lambda_configured: isParserLambdaConfigured(),
       },
     });
   } catch (err) {
@@ -436,6 +685,188 @@ router.get("/", fileImportAuth, async (req, res) => {
     return res.status(500).json({
       success: false,
       error: err?.message || "Failed to load file imports",
+    });
+  }
+});
+
+router.get("/:importId/processing-status", fileImportAuth, async (req, res) => {
+  const allowFallback = FILE_IMPORTS_SKIP_AUTH || FILE_IMPORTS_TEST_MODE;
+  const actor = await resolveFileImportUser(req, { allowFallback });
+  if (actor.error) {
+    return res.status(actor.status || 401).json({
+      success: false,
+      error: actor.error,
+    });
+  }
+
+  const importId = parseImportIdParam(req.params.importId);
+  if (!importId) {
+    return res.status(400).json({ success: false, error: "Invalid import id" });
+  }
+
+  try {
+    const row = await loadProcessingStatus(pool, importId);
+    if (!row) {
+      return res.status(404).json({ success: false, error: "Import not found" });
+    }
+
+    const meta = displayStatusFromImport({
+      importStatus: row.import_status,
+      queueStatus: row.queue_status,
+      runStatus: row.run_status,
+      outcome: row.outcome,
+      progressPercent: row.progress_percent,
+      currentStage: row.current_stage,
+    });
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        file_import_id: Number(row.file_import_id),
+        import_code: `IMP-${row.file_import_id}`,
+        file_name: row.file_name,
+        import_status: row.import_status,
+        queue_id: row.queue_id != null ? Number(row.queue_id) : null,
+        queue_status: row.queue_status || null,
+        attempt_count:
+          row.attempt_count != null ? Number(row.attempt_count) : null,
+        max_attempts:
+          row.max_attempts != null ? Number(row.max_attempts) : null,
+        last_error: row.last_error || null,
+        next_attempt_at: row.next_attempt_at || null,
+        queue_started_at: row.queue_started_at || null,
+        queue_completed_at: row.queue_completed_at || null,
+        run_id: row.run_id != null ? Number(row.run_id) : null,
+        attempt_no: row.attempt_no != null ? Number(row.attempt_no) : null,
+        parser_version: row.parser_version || null,
+        worker_id: row.worker_id || null,
+        run_status: row.run_status || null,
+        current_stage: row.current_stage || null,
+        stage_label: meta.current_stage,
+        stage_status: row.stage_status || null,
+        progress_percent:
+          row.progress_percent != null ? Number(row.progress_percent) : null,
+        stage_timestamps: row.stage_timestamps || {},
+        outcome: row.outcome || null,
+        source_rows: row.source_rows != null ? Number(row.source_rows) : null,
+        data_rows: row.data_rows != null ? Number(row.data_rows) : null,
+        excluded_rows:
+          row.excluded_rows != null ? Number(row.excluded_rows) : null,
+        staging_rows:
+          row.staging_rows != null ? Number(row.staging_rows) : null,
+        warning_count:
+          row.warning_count != null ? Number(row.warning_count) : null,
+        blocking_error_count:
+          row.blocking_error_count != null
+            ? Number(row.blocking_error_count)
+            : null,
+        warnings: row.warnings ?? null,
+        error_code: row.error_code || null,
+        error_message: row.error_message || null,
+        result_summary: row.result_summary ?? null,
+        run_started_at: row.run_started_at || null,
+        run_completed_at: row.run_completed_at || null,
+        display_status: meta.display_status,
+        status_variant: meta.status_variant,
+        progress: meta.progress,
+        is_terminal: isTerminalDisplayStatus(meta.display_status),
+      },
+    });
+  } catch (err) {
+    console.error("GET /api/file-imports/:id/processing-status:", err);
+    return res.status(500).json({
+      success: false,
+      error: err?.message || "Failed to load processing status",
+    });
+  }
+});
+
+/** Parsed staging rows for Review Import (from Lambda, not raw S3 preview). */
+router.get("/:importId/review-rows", fileImportAuth, async (req, res) => {
+  const allowFallback = FILE_IMPORTS_SKIP_AUTH || FILE_IMPORTS_TEST_MODE;
+  const actor = await resolveFileImportUser(req, { allowFallback });
+  if (actor.error) {
+    return res.status(actor.status || 401).json({
+      success: false,
+      error: actor.error,
+    });
+  }
+
+  const importId = parseImportIdParam(req.params.importId);
+  if (!importId) {
+    return res.status(400).json({ success: false, error: "Invalid import id" });
+  }
+
+  const limit = Math.min(
+    5000,
+    Math.max(1, parsePositiveInt(req.query?.limit) || 2000),
+  );
+
+  try {
+    const runRes = await pool.query(
+      `
+      SELECT
+        id, status, outcome, progress_percent, current_stage,
+        source_rows, data_rows, excluded_rows, staging_rows,
+        warning_count, blocking_error_count, result_summary
+      FROM file_import_runs
+      WHERE file_import_id = $1::bigint
+      ORDER BY id DESC
+      LIMIT 1
+      `,
+      [importId],
+    );
+    const run = runRes.rows[0] || null;
+    if (!run) {
+      return res.status(200).json({
+        success: true,
+        data: {
+          import_id: importId,
+          run_id: null,
+          records: [],
+          message:
+            "Parser has not produced a run yet. Wait until processing finishes.",
+          ...buildReviewSummaryFromRecords([], null),
+        },
+      });
+    }
+
+    const stagingRes = await pool.query(
+      `
+      SELECT *
+      FROM file_import_staging_rows
+      WHERE file_import_id = $1::bigint
+        AND import_run_id = $2::bigint
+      ORDER BY source_row_number NULLS LAST, id ASC
+      LIMIT $3::int
+      `,
+      [importId, run.id, limit],
+    );
+
+    const records = stagingRes.rows.map((row, index) =>
+      mapStagingRowToReviewRecord(row, index),
+    );
+    const summary = buildReviewSummaryFromRecords(records, run);
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        import_id: importId,
+        run_id: Number(run.id),
+        outcome: run.outcome || null,
+        run_status: run.status || null,
+        records,
+        message: records.length
+          ? null
+          : "Parser finished but no staging rows were written for this run.",
+        ...summary,
+      },
+    });
+  } catch (err) {
+    console.error("GET /api/file-imports/:id/review-rows:", err);
+    return res.status(500).json({
+      success: false,
+      error: err?.message || "Failed to load review rows",
     });
   }
 });
@@ -520,7 +951,14 @@ router.get("/:importId", fileImportAuth, async (req, res) => {
       return res.status(404).json({ success: false, error: "Import not found" });
     }
 
-    const meta = displayStatusFromImport(row.import_status, row.queue_status);
+    const meta = displayStatusFromImport({
+      importStatus: row.import_status,
+      queueStatus: row.queue_status,
+      runStatus: row.run_status,
+      outcome: row.outcome,
+      progressPercent: row.progress_percent,
+      currentStage: row.current_stage,
+    });
     const fileViewUrl = await resolveFileViewUrl(row);
     const distName = String(row.distributor_name || "").trim();
     const distCode = String(row.distributor_code || "").trim();
@@ -535,10 +973,23 @@ router.get("/:importId", fileImportAuth, async (req, res) => {
         report_type: row.report_type,
         report_type_category: reportTypeCategory(row.report_type),
         import_status: row.import_status,
+        queue_id: row.queue_id != null ? Number(row.queue_id) : null,
         queue_status: row.queue_status,
+        attempt_count:
+          row.attempt_count != null ? Number(row.attempt_count) : null,
+        last_error: row.queue_last_error || null,
+        run_id: row.run_id != null ? Number(row.run_id) : null,
+        run_status: row.run_status || null,
+        current_stage: row.current_stage || null,
+        stage_label: meta.current_stage,
+        stage_status: row.stage_status || null,
+        progress_percent:
+          row.progress_percent != null ? Number(row.progress_percent) : null,
+        outcome: row.outcome || null,
         display_status: meta.display_status,
         status_variant: meta.status_variant,
         progress: meta.progress,
+        is_terminal: isTerminalDisplayStatus(meta.display_status),
         distributor_id: row.distributor_id,
         distributor_name: distName || distCode || null,
         distributor_code: distCode || null,
@@ -750,15 +1201,40 @@ router.post("/", fileImportAuth, upload.single("file"), async (req, res) => {
 
     await client.query("COMMIT");
 
+    const queueId = queueRes.rows[0]?.id ?? null;
     const uploadedByName = String(user.display_name || "").trim();
+
+    // Fast path: async invoke Lambda with queue_id. Do not wait for parse.
+    // If invoke fails, EventBridge sweep ({"action":"sweep"}) will still pick PENDING jobs.
+    let parserInvoke = {
+      invoked: false,
+      skipped: !queueId,
+      error: queueId ? undefined : "missing queue_id",
+    };
+    if (queueId != null) {
+      parserInvoke = await invokeParserLambda({ queueId });
+      if (!parserInvoke.invoked) {
+        console.error(
+          "file-imports parser Lambda invoke failed (queue will rely on sweep):",
+          parserInvoke.error || parserInvoke,
+        );
+      }
+    }
 
     return res.status(201).json({
       success: true,
       data: {
         file_import_id: fileImportId,
-        queue_id: queueRes.rows[0]?.id ?? null,
+        queue_id: queueId,
         status: importRes.rows[0]?.status ?? "QUEUED",
         queue_status: queueRes.rows[0]?.status ?? "PENDING",
+        display_status: "Queued",
+        parser_lambda: {
+          invoked: Boolean(parserInvoke.invoked),
+          function_name: parserInvoke.functionName || null,
+          region: parserInvoke.region || null,
+          error: parserInvoke.error || null,
+        },
         distributor_id: distributorId,
         distributor_code: distributorCode,
         state_code: storageStateCode,
