@@ -266,6 +266,179 @@ router.post("/", async (req, res) => {
   }
 });
 
+async function findDistributorById(id) {
+  const result = await pool.query(
+    `
+    SELECT id, distributor_name, distributor_code, is_active, updated_at
+    FROM distributors
+    WHERE id = $1 AND deleted_at IS NULL
+    LIMIT 1
+    `,
+    [id],
+  );
+  return result.rows[0] ?? null;
+}
+
+async function findDuplicateDistributor(name, code, excludeId = null) {
+  const result = await pool.query(
+    `
+    SELECT id
+    FROM distributors
+    WHERE deleted_at IS NULL
+      AND id IS DISTINCT FROM $3
+      AND (
+        LOWER(TRIM(distributor_name)) = LOWER($1)
+        OR UPPER(TRIM(distributor_code)) = $2
+      )
+    LIMIT 1
+    `,
+    [name, code, excludeId],
+  );
+  return result.rows[0] ?? null;
+}
+
+router.patch("/:id", async (req, res) => {
+  const id = Number.parseInt(String(req.params.id), 10);
+  if (!Number.isFinite(id) || id < 1) {
+    return res.status(400).json({ success: false, error: "Invalid distributor id" });
+  }
+
+  const existing = await findDistributorById(id);
+  if (!existing) {
+    return res.status(404).json({ success: false, error: "Distributor not found" });
+  }
+
+  const name = String(
+    req.body?.name ?? req.body?.distributor_name ?? existing.distributor_name,
+  ).trim();
+  const code = String(
+    req.body?.code ?? req.body?.distributor_code ?? existing.distributor_code,
+  )
+    .trim()
+    .toUpperCase();
+
+  let isActive = existing.is_active;
+  if (req.body?.is_active !== undefined) {
+    isActive = Boolean(req.body.is_active);
+  } else if (req.body?.isActive !== undefined) {
+    isActive = Boolean(req.body.isActive);
+  } else if (req.body?.status !== undefined) {
+    isActive = String(req.body.status).toLowerCase() !== "inactive";
+  }
+
+  if (!name) {
+    return res.status(400).json({ success: false, error: "Distributor name is required" });
+  }
+  if (!code) {
+    return res.status(400).json({ success: false, error: "Distributor code is required" });
+  }
+
+  try {
+    const duplicate = await findDuplicateDistributor(name, code, id);
+    if (duplicate) {
+      return res.status(409).json({
+        success: false,
+        error: "A distributor with this name or code already exists",
+      });
+    }
+
+    const update = await pool.query(
+      `
+      UPDATE distributors
+      SET distributor_name = $1,
+          distributor_code = $2,
+          is_active = $3,
+          updated_at = NOW()
+      WHERE id = $4
+        AND deleted_at IS NULL
+      RETURNING id, distributor_name, distributor_code, is_active, updated_at
+      `,
+      [name, code, isActive, id],
+    );
+
+    const row = update.rows[0];
+    if (!row) {
+      return res.status(404).json({ success: false, error: "Distributor not found" });
+    }
+
+    const current = mapCreatedDistributor(row);
+    const prior = groupByDistributor(
+      (
+        await pool.query(MAPPINGS_SQL)
+      ).rows.filter((r) => Number(r.distributor_id) === id),
+    )[0];
+
+    return res.status(200).json({
+      success: true,
+      data: prior
+        ? {
+            ...prior,
+            name: current.name,
+            code: current.code,
+            status: current.status,
+            lastUpdated: current.lastUpdated,
+          }
+        : current,
+    });
+  } catch (err) {
+    console.error("PATCH /api/distributors/:id:", err);
+    return res.status(500).json({
+      success: false,
+      error: err?.message || "Failed to update distributor",
+    });
+  }
+});
+
+router.delete("/:id", async (req, res) => {
+  const id = Number.parseInt(String(req.params.id), 10);
+  if (!Number.isFinite(id) || id < 1) {
+    return res.status(400).json({ success: false, error: "Invalid distributor id" });
+  }
+
+  try {
+    const existing = await findDistributorById(id);
+    if (!existing) {
+      return res.status(404).json({ success: false, error: "Distributor not found" });
+    }
+
+    await pool.query("BEGIN");
+    await pool.query(
+      `
+      UPDATE state_distributors
+      SET deleted_at = NOW(), updated_at = NOW()
+      WHERE distributor_id = $1 AND deleted_at IS NULL
+      `,
+      [id],
+    );
+    const removed = await pool.query(
+      `
+      UPDATE distributors
+      SET deleted_at = NOW(), updated_at = NOW()
+      WHERE id = $1 AND deleted_at IS NULL
+      RETURNING id
+      `,
+      [id],
+    );
+    await pool.query("COMMIT");
+
+    if (!removed.rows[0]) {
+      return res.status(404).json({ success: false, error: "Distributor not found" });
+    }
+
+    return res.status(200).json({
+      success: true,
+      data: { id },
+    });
+  } catch (err) {
+    await pool.query("ROLLBACK").catch(() => {});
+    console.error("DELETE /api/distributors/:id:", err);
+    return res.status(500).json({
+      success: false,
+      error: err?.message || "Failed to delete distributor",
+    });
+  }
+});
+
 router.get("/", async (_req, res) => {
   try {
     const [mappingResult, statsResult, catalogResult] = await Promise.all([
