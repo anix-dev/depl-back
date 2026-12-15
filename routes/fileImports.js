@@ -23,6 +23,7 @@ import {
 import {
   buildReconciliationPayload,
   rematchImportStaging,
+  resolveStagingIssue,
 } from "../lib/fileImportMatching.js";
 import {
   invokeParserLambda,
@@ -848,6 +849,7 @@ router.get("/:importId/reconciliation", fileImportAuth, async (req, res) => {
         distributor_name: importRow.distributor_name,
         distributor_code: importRow.distributor_code,
         state_code: importRow.state_code,
+        catalog_products: rematch.catalog_products || [],
         glossary: {
           brand: "brands table (also product_lines.supplier_id)",
           product_sku: "products table (sellable SKU / product)",
@@ -861,6 +863,75 @@ router.get("/:importId/reconciliation", fileImportAuth, async (req, res) => {
     return res.status(500).json({
       success: false,
       error: err?.message || "Failed to load reconciliation",
+    });
+  }
+});
+
+/** Apply map / create / exclude for one reconciliation staging issue. */
+router.post("/:importId/resolve-issue", fileImportAuth, async (req, res) => {
+  const allowFallback = FILE_IMPORTS_SKIP_AUTH || FILE_IMPORTS_TEST_MODE;
+  const actor = await resolveFileImportUser(req, { allowFallback });
+  if (actor.error) {
+    return res.status(actor.status || 401).json({
+      success: false,
+      error: actor.error,
+    });
+  }
+
+  const importId = parseImportIdParam(req.params.importId);
+  if (!importId) {
+    return res.status(400).json({ success: false, error: "Invalid import id" });
+  }
+
+  const stagingRowId =
+    req.body?.staging_row_id ?? req.body?.stagingRowId ?? req.body?.issue_id;
+  const action = req.body?.action ?? req.body?.resolution;
+  const productId = req.body?.product_id ?? req.body?.productId;
+
+  try {
+    const importRow = await loadFileImportById(pool, importId);
+    if (!importRow) {
+      return res.status(404).json({ success: false, error: "Import not found" });
+    }
+
+    const resolved = await resolveStagingIssue(pool, importId, {
+      stagingRowId,
+      action,
+      productId,
+    });
+
+    const rematch = await rematchImportStaging(pool, importId, { persist: true });
+    const runRes = rematch.runId
+      ? await pool.query(
+          `
+          SELECT outcome, source_rows, data_rows, staging_rows, status
+          FROM file_import_runs WHERE id = $1::bigint
+          `,
+          [rematch.runId],
+        )
+      : { rows: [] };
+    const payload = buildReconciliationPayload(
+      rematch.rows || [],
+      runRes.rows[0] || {},
+    );
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        resolved,
+        import_id: importId,
+        catalog_products: rematch.catalog_products || [],
+        ...payload,
+      },
+    });
+  } catch (err) {
+    const status = err?.statusCode || 500;
+    if (status >= 500) {
+      console.error("POST /api/file-imports/:id/resolve-issue:", err);
+    }
+    return res.status(status).json({
+      success: false,
+      error: err?.message || "Failed to resolve issue",
     });
   }
 });
