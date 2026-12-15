@@ -2,11 +2,20 @@ import express from "express";
 import multer from "multer";
 import { getPool } from "../db.js";
 import {
+  resolveProductCatalogAuth,
+  isPlatformAdmin,
+  assertBrandScope,
+  catalogAccessPayload,
+} from "../lib/productCatalogAuth.js";
+import {
   fetchSetupPayload,
   fetchSkuDetail,
   saveSkuFromUiBody,
   softDeleteSku,
   importCatalogFile,
+  exportCatalogCsv,
+  buildImportTemplateCsv,
+  listImportHistory,
 } from "../products-skus/depletionsCatalogBridge.js";
 
 const pool = getPool();
@@ -22,44 +31,49 @@ const err = (code, message) =>
 const uid = (v) =>
   Number.isSafeInteger(Number(v)) && Number(v) > 0 ? Number(v) : null;
 
-function resolveAuth(req) {
-  const userId = uid(req.user?.userId ?? req.user?.id);
-  if (!userId) throw err(401, "Unauthorized");
-
-  const devRole = String(process.env.DEV_ROLE ?? "").trim();
-  const devBrandId = uid(process.env.DEV_BRAND_ID);
-
-  // Brand-scoped API only when both DEV_ROLE and DEV_BRAND_ID are set.
-  // BRAND_ADMIN without a brand id would block every create (403).
-  if (devRole === "BRAND_ADMIN" && devBrandId) {
-    return { userId, role: "BRAND_ADMIN", brandId: devBrandId };
-  }
-
-  return { userId, role: "PLATFORM_ADMIN", brandId: null };
-}
-
-function brandIdsMatch(a, b) {
-  const left = uid(a);
-  const right = uid(b);
-  return left != null && right != null && left === right;
-}
-
-router.use((req, _res, next) => {
+router.use(async (req, _res, next) => {
   try {
-    req.auth = resolveAuth(req);
+    req.auth = await resolveProductCatalogAuth(pool, req);
     next();
   } catch (e) {
     next(e);
   }
 });
 
-const isAdmin = (req) => req.auth.role === "PLATFORM_ADMIN";
-
 router.get("/setup", async (req, res, next) => {
   try {
-    const brandId = isAdmin(req) ? null : req.auth.brandId;
+    const brandId = isPlatformAdmin(req.auth) ? null : req.auth.brandId;
     const payload = await fetchSetupPayload(pool, { brandId });
-    res.json(payload);
+    res.json({
+      access: catalogAccessPayload(req.auth),
+      ...payload,
+    });
+  } catch (e) {
+    next(e);
+  }
+});
+
+router.get("/template", (_req, res) => {
+  res.set("Content-Type", "text/csv; charset=utf-8");
+  res.attachment("depletions_product_import_template.csv");
+  res.send(buildImportTemplateCsv());
+});
+
+router.get("/export", async (req, res, next) => {
+  try {
+    const csv = await exportCatalogCsv(pool, req.auth, req.query);
+    res.set("Content-Type", "text/csv; charset=utf-8");
+    res.attachment("depletions_products_export.csv");
+    res.send(csv);
+  } catch (e) {
+    next(e);
+  }
+});
+
+router.get("/import-history", async (req, res, next) => {
+  try {
+    const result = await listImportHistory(pool, req.auth);
+    res.json(result);
   } catch (e) {
     next(e);
   }
@@ -75,7 +89,7 @@ router.post("/import", upload.single("file"), async (req, res, next) => {
       pool,
       req.file.buffer,
       req.file.originalname,
-      req.auth.userId,
+      req.auth,
     );
     res.json(result);
   } catch (e) {
@@ -88,9 +102,7 @@ router.get("/:id", async (req, res, next) => {
     const id = uid(req.params.id);
     if (!id) throw err(400, "Invalid id");
     const detail = await fetchSkuDetail(pool, id);
-    if (!isAdmin(req) && !brandIdsMatch(detail.brand_id, req.auth.brandId)) {
-      throw err(403, "Brand access denied");
-    }
+    assertBrandScope(req.auth, detail.brand_id);
     res.json(detail);
   } catch (e) {
     next(e);
@@ -99,10 +111,14 @@ router.get("/:id", async (req, res, next) => {
 
 router.post("/", async (req, res, next) => {
   try {
-    if (!isAdmin(req) && !brandIdsMatch(req.body?.brand_id, req.auth.brandId)) {
-      throw err(403, "Brand access denied");
-    }
-    const result = await saveSkuFromUiBody(pool, req.body, null, req.auth.userId);
+    assertBrandScope(req.auth, req.body?.brand_id);
+    const result = await saveSkuFromUiBody(
+      pool,
+      req.body,
+      null,
+      req.auth.userId,
+      req.auth,
+    );
     res.status(201).json(result);
   } catch (e) {
     next(e);
@@ -113,13 +129,16 @@ router.put("/:id", async (req, res, next) => {
   try {
     const id = uid(req.params.id);
     if (!id) throw err(400, "Invalid id");
-  if (!isAdmin(req)) {
-      const detail = await fetchSkuDetail(pool, id);
-      if (!brandIdsMatch(detail.brand_id, req.auth.brandId)) {
-        throw err(403, "Brand access denied");
-      }
-    }
-    const result = await saveSkuFromUiBody(pool, req.body, id, req.auth.userId);
+    const detail = await fetchSkuDetail(pool, id);
+    assertBrandScope(req.auth, detail.brand_id);
+    assertBrandScope(req.auth, req.body?.brand_id);
+    const result = await saveSkuFromUiBody(
+      pool,
+      req.body,
+      id,
+      req.auth.userId,
+      req.auth,
+    );
     res.json(result);
   } catch (e) {
     next(e);
@@ -130,13 +149,7 @@ router.delete("/:id", async (req, res, next) => {
   try {
     const id = uid(req.params.id);
     if (!id) throw err(400, "Invalid id");
-    if (!isAdmin(req)) {
-      const detail = await fetchSkuDetail(pool, id);
-      if (!brandIdsMatch(detail.brand_id, req.auth.brandId)) {
-        throw err(403, "Brand access denied");
-      }
-    }
-    const result = await softDeleteSku(pool, id, req.auth.userId);
+    const result = await softDeleteSku(pool, id, req.auth.userId, req.auth);
     res.json(result);
   } catch (e) {
     next(e);

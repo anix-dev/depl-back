@@ -3,7 +3,43 @@
  * Tables: product_lines, products, brand_distributors, brand_distributor_states,
  * distributor_product_mappings.
  */
+import { createHash, randomUUID } from "node:crypto";
 import { parse as parseCSV } from "csv-parse/sync";
+import { assertBrandScope, isPlatformAdmin } from "../lib/productCatalogAuth.js";
+import {
+  putDepletionFileToS3,
+  S3_BUCKET,
+} from "../lib/depletionUploadS3.js";
+
+export const IMPORT_TEMPLATE_HEADERS = [
+  "brand_code",
+  "sku_code",
+  "name",
+  "description",
+  "product_line",
+  "size_value",
+  "size_unit",
+  "units_per_case",
+  "upc_code",
+  "scc_code",
+  "inventory_label",
+  "status",
+  "distributor_code",
+  "state_code",
+  "source_sku",
+  "source_product_name",
+];
+
+function csvEscape(value) {
+  const t = String(value ?? "");
+  const safe = /^[=+@\-\t\r]/.test(t) ? `'${t}` : t;
+  if (/[",\n\r]/.test(safe)) return `"${safe.replace(/"/g, '""')}"`;
+  return safe;
+}
+
+export function buildImportTemplateCsv() {
+  return `${IMPORT_TEMPLATE_HEADERS.join(",")}\n`;
+}
 
 const err = (code, message) =>
   Object.assign(new Error(message), { status: code });
@@ -123,14 +159,16 @@ async function lookupBrand(c, brandId) {
   if (!v) throw err(422, "Brand not found");
 }
 
-async function saveProductRow(c, body, userId, productId = null) {
+async function saveProductRow(c, body, userId, productId = null, auth = null) {
   const brandId = uid(body.brand_id);
   const code = normalize(body.sku_code);
   const name = normalize(body.name);
   if (!brandId || !code || !name) {
     throw err(422, "Brand, SKU code and product name are required");
   }
+  if (auth) assertBrandScope(auth, brandId);
   await lookupBrand(c, brandId);
+  const platform = auth ? isPlatformAdmin(auth) : true;
 
   const size =
     body.size_value === "" || body.size_value == null
@@ -194,6 +232,7 @@ async function saveProductRow(c, body, userId, productId = null) {
       [productId],
     );
     if (!prev) throw err(404, "Product not found");
+    if (auth) assertBrandScope(auth, prev.brand_id);
     if (Number(prev.brand_id) !== brandId) {
       throw err(
         422,
@@ -222,10 +261,10 @@ async function saveProductRow(c, body, userId, productId = null) {
 
   for (const rel of arr(body.relations)) {
     const did = uid(rel.distributor_id);
-    if (!did) continue;
+    if (!did) throw err(422, "Distributor required for relationship");
     let row = await one(
       c,
-      `SELECT id FROM public.brand_distributors WHERE brand_id=$1 AND distributor_id=$2 AND deleted_at IS NULL ORDER BY id LIMIT 1`,
+      `SELECT id FROM public.brand_distributors WHERE brand_id=$1 AND distributor_id=$2 AND deleted_at IS NULL AND status='ACTIVE' ORDER BY id LIMIT 1`,
       [brandId, did],
     );
     if (!row) {
@@ -241,7 +280,7 @@ async function saveProductRow(c, body, userId, productId = null) {
       if (!sid) continue;
       const sd = await one(
         c,
-        `SELECT id FROM public.state_distributors WHERE distributor_id=$1 AND state_id=$2 AND deleted_at IS NULL`,
+        `SELECT id FROM public.state_distributors WHERE distributor_id=$1 AND state_id=$2 AND deleted_at IS NULL AND COALESCE(is_active, TRUE)=TRUE`,
         [did, sid],
       );
       if (!sd) {
@@ -281,14 +320,32 @@ async function saveProductRow(c, body, userId, productId = null) {
       if (!["PENDING", "APPROVED", "REJECTED"].includes(stat)) {
         throw err(422, "Invalid mapping status");
       }
-      if (stat === "APPROVED") {
-        const relation = await one(
+      if (stat === "APPROVED" && !platform) {
+        throw err(403, "Only Platform Admin can approve mappings");
+      }
+      const relation = await one(
+        c,
+        `SELECT id FROM public.brand_distributors WHERE brand_id=$1 AND distributor_id=$2 AND deleted_at IS NULL AND status='ACTIVE'`,
+        [brandId, dist],
+      );
+      if (!relation) {
+        throw err(422, "Add brand-distributor relationship before alias");
+      }
+      if (state) {
+        const activeCoverage = await one(
           c,
-          `SELECT id FROM public.brand_distributors WHERE brand_id=$1 AND distributor_id=$2 AND deleted_at IS NULL`,
-          [brandId, dist],
+          `SELECT 1 FROM public.brand_distributor_states bds
+           INNER JOIN public.state_distributors sd ON sd.id = bds.state_distributor_id
+           WHERE bds.brand_distributor_id = $1 AND bds.deleted_at IS NULL AND bds.is_active = TRUE
+             AND sd.state_id = $2 AND sd.distributor_id = $3 AND sd.deleted_at IS NULL
+             AND COALESCE(sd.is_active, TRUE) = TRUE`,
+          [relation.id, state, dist],
         );
-        if (!relation) {
-          throw err(422, "Add brand-distributor relationship before approving alias");
+        if (!activeCoverage) {
+          throw err(
+            422,
+            "State is not linked to this brand/distributor. Add coverage before alias",
+          );
         }
       }
 
@@ -458,11 +515,17 @@ export async function fetchSkuDetail(pool, productId) {
   };
 }
 
-export async function saveSkuFromUiBody(pool, body, productId = null, userId) {
-  return tx(pool, (c) => saveProductRow(c, body, userId, productId));
+export async function saveSkuFromUiBody(
+  pool,
+  body,
+  productId = null,
+  userId,
+  auth,
+) {
+  return tx(pool, (c) => saveProductRow(c, body, userId, productId, auth));
 }
 
-export async function softDeleteSku(pool, productId, userId) {
+export async function softDeleteSku(pool, productId, userId, auth) {
   return tx(pool, async (c) => {
     const p = await one(
       c,
@@ -470,6 +533,7 @@ export async function softDeleteSku(pool, productId, userId) {
       [productId],
     );
     if (!p) throw err(404, "Product not found");
+    if (auth) assertBrandScope(auth, p.brand_id);
     await c.query(
       `UPDATE public.products SET status='INACTIVE', deleted_at=NOW(), deleted_by=$2, updated_by=$2 WHERE id=$1`,
       [productId, userId],
@@ -483,7 +547,24 @@ export async function softDeleteSku(pool, productId, userId) {
   });
 }
 
-export async function importCatalogFile(pool, buffer, filename, userId) {
+async function tableExists(pool, name) {
+  const { rows } = await pool.query(
+    `
+    SELECT 1 FROM information_schema.tables
+    WHERE table_schema = 'public' AND table_name = $1 LIMIT 1
+    `,
+    [name],
+  );
+  return rows.length > 0;
+}
+
+export async function importCatalogFile(
+  pool,
+  buffer,
+  filename,
+  auth,
+) {
+  const userId = auth.userId;
   let rows;
   try {
     rows = parseCSV(buffer, {
@@ -497,6 +578,40 @@ export async function importCatalogFile(pool, buffer, filename, userId) {
   }
   if (rows.length > 5000) throw err(422, "Maximum 5000 data rows per import");
 
+  const sha = createHash("sha256").update(buffer).digest("hex");
+  const now = new Date();
+  const key = `product-catalog/year=${now.getUTCFullYear()}/month=${String(now.getUTCMonth() + 1).padStart(2, "0")}/${randomUUID()}.csv`;
+  let bucket = S3_BUCKET || "local";
+  let s3Key = key;
+  if (S3_BUCKET) {
+    await putDepletionFileToS3({
+      buffer,
+      key,
+      contentType: "text/csv",
+    });
+  } else {
+    s3Key = `no-s3/${sha}.csv`;
+  }
+
+  let importId = null;
+  if (await tableExists(pool, "product_catalog_imports")) {
+    const rec = await one(
+      pool,
+      `INSERT INTO public.product_catalog_imports(
+         original_filename, s3_bucket, s3_object_key, sha256, status, brand_id, created_by, updated_by
+       ) VALUES ($1,$2,$3,$4,'PROCESSING',$5,$6,$6) RETURNING id`,
+      [
+        filename,
+        bucket,
+        s3Key,
+        sha,
+        isPlatformAdmin(auth) ? null : auth.brandId,
+        userId,
+      ],
+    );
+    importId = rec?.id != null ? Number(rec.id) : null;
+  }
+
   const distributors = await loadDistributors(pool);
   const states = await loadStates(pool);
   let imported = 0;
@@ -506,13 +621,14 @@ export async function importCatalogFile(pool, buffer, filename, userId) {
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i];
     try {
-      await tx(async (c) => {
+      await tx(pool, async (c) => {
         const b = await one(
           c,
           `SELECT id FROM public.brands WHERE lower(brand_code)=lower($1) AND deleted_at IS NULL`,
           [normalize(row.brand_code)],
         );
         if (!b) throw err(422, "Unknown brand_code");
+        assertBrandScope(auth, b.id);
 
         const distCode = normalize(row.distributor_code);
         const stateCode = normalize(row.state_code);
@@ -538,9 +654,7 @@ export async function importCatalogFile(pool, buffer, filename, userId) {
           let sid = null;
           if (stateCode) {
             const s =
-              states.find(
-                (x) => x.state_code === stateCode.toUpperCase(),
-              ) ||
+              states.find((x) => x.state_code === stateCode.toUpperCase()) ||
               (await one(
                 c,
                 `SELECT id FROM public.states WHERE state_code=$1 AND deleted_at IS NULL`,
@@ -598,6 +712,8 @@ export async function importCatalogFile(pool, buffer, filename, userId) {
             aliases,
           },
           userId,
+          null,
+          auth,
         );
       });
       imported++;
@@ -609,5 +725,139 @@ export async function importCatalogFile(pool, buffer, filename, userId) {
     }
   }
 
-  return { imported, failed, failures, name: filename };
+  const status = failed ? (imported ? "PARTIAL_SUCCESS" : "FAILED") : "COMPLETED";
+  if (importId != null) {
+    await pool.query(
+      `UPDATE public.product_catalog_imports SET imported_rows=$2,failed_rows=$3,status=$4,error_details=$5::jsonb,updated_by=$6,updated_at=NOW() WHERE id=$1`,
+      [importId, imported, failed, status, JSON.stringify(failures), userId],
+    );
+  }
+
+  return {
+    importId,
+    imported,
+    failed,
+    failures,
+    name: filename,
+    s3Key,
+  };
+}
+
+export async function exportCatalogCsv(pool, auth, query = {}) {
+  const bid = isPlatformAdmin(auth)
+    ? uid(query.brand_id)
+    : auth.brandId;
+  const st = ["ACTIVE", "INACTIVE"].includes(query.status) ? query.status : null;
+  const dist = uid(query.distributor_id);
+  const term = String(query.search || "").slice(0, 150);
+  const { rows } = await pool.query(
+    `
+    SELECT b.brand_code, p.sku_code, p.name, p.description, pl.name AS product_line,
+           p.size_value, p.size_unit, p.units_per_case, p.upc_code, p.scc_code,
+           p.inventory_label, p.status, d.distributor_code, s.state_code,
+           m.distributor_sku, m.distributor_product_name
+    FROM public.products p
+    INNER JOIN public.brands b ON b.id = p.brand_id
+    LEFT JOIN public.product_lines pl ON pl.id = p.product_line_id
+    LEFT JOIN public.distributor_product_mappings m ON m.product_id = p.id AND m.deleted_at IS NULL
+    LEFT JOIN public.distributors d ON d.id = m.distributor_id
+    LEFT JOIN public.states s ON s.id = m.state_id
+    WHERE p.deleted_at IS NULL AND ($1::bigint IS NULL OR p.brand_id = $1)
+      AND ($2::text IS NULL OR p.status = $2)
+      AND ($3::bigint IS NULL OR EXISTS(
+        SELECT 1 FROM public.distributor_product_mappings mm
+        WHERE mm.product_id = p.id AND mm.distributor_id = $3 AND mm.deleted_at IS NULL))
+      AND ($4::text = '' OR p.sku_code ILIKE '%' || $4 || '%' OR p.name ILIKE '%' || $4 || '%'
+        OR COALESCE(m.distributor_sku, '') ILIKE '%' || $4 || '%')
+    ORDER BY b.brand_code, p.sku_code, m.id
+    LIMIT 25000
+    `,
+    [bid, st, dist, term],
+  );
+  const lines = [IMPORT_TEMPLATE_HEADERS.join(",")];
+  for (const row of rows) {
+    lines.push(
+      IMPORT_TEMPLATE_HEADERS.map((h) => csvEscape(row[h])).join(","),
+    );
+  }
+  return lines.join("\n");
+}
+
+export async function listImportHistory(pool, auth) {
+  if (!(await tableExists(pool, "product_catalog_imports"))) {
+    return { imports: [] };
+  }
+  const bid = isPlatformAdmin(auth) ? null : auth.brandId;
+  const { rows } = await pool.query(
+    `
+    SELECT id, brand_id, original_filename, imported_rows, failed_rows, status,
+           error_details, created_at
+    FROM public.product_catalog_imports
+    WHERE deleted_at IS NULL AND ($1::bigint IS NULL OR brand_id = $1)
+    ORDER BY id DESC LIMIT 50
+    `,
+    [bid],
+  );
+  return { imports: rows };
+}
+
+export async function createProductLine(pool, body, auth) {
+  const bid = uid(body.brand_id);
+  const name = normalize(body.name);
+  if (!bid || !name) throw err(422, "brand_id and name required");
+  assertBrandScope(auth, bid);
+  await lookupBrand(pool, bid);
+  return one(
+    pool,
+    `INSERT INTO public.product_lines(brand_id,name,description,created_by,updated_by)
+     VALUES($1,$2,$3,$4,$4) RETURNING *`,
+    [bid, name, normalize(body.description) || null, auth.userId],
+  );
+}
+
+export async function updateProductLine(pool, lineId, body, auth) {
+  const line = await one(
+    pool,
+    `SELECT * FROM public.product_lines WHERE id=$1 AND deleted_at IS NULL`,
+    [lineId],
+  );
+  if (!line) throw err(404, "Product line not found");
+  assertBrandScope(auth, line.brand_id);
+  const name = normalize(body.name);
+  if (!name) throw err(422, "name required");
+  return one(
+    pool,
+    `UPDATE public.product_lines SET name=$1, description=$2, status=$3, updated_by=$4
+     WHERE id=$5 RETURNING *`,
+    [
+      name,
+      normalize(body.description) || null,
+      body.status === "INACTIVE" ? "INACTIVE" : "ACTIVE",
+      auth.userId,
+      lineId,
+    ],
+  );
+}
+
+export async function deleteProductLine(pool, lineId, auth) {
+  const line = await one(
+    pool,
+    `SELECT * FROM public.product_lines WHERE id=$1 AND deleted_at IS NULL`,
+    [lineId],
+  );
+  if (!line) throw err(404, "Product line not found");
+  assertBrandScope(auth, line.brand_id);
+  const used = await one(
+    pool,
+    `SELECT 1 FROM public.products WHERE product_line_id=$1 AND deleted_at IS NULL LIMIT 1`,
+    [lineId],
+  );
+  if (used) {
+    throw err(409, "This product line has active products; move them before deleting");
+  }
+  await pool.query(
+    `UPDATE public.product_lines SET deleted_at=NOW(), deleted_by=$2, updated_by=$2 WHERE id=$1`,
+    [lineId, auth.userId],
+  );
+  return { deleted: true, id: lineId };
 }
