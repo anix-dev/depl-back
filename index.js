@@ -9,6 +9,7 @@ import { router as brandOnboardingRoute } from "./routes/brandOnboarding.js";
 import { router as activityRoute } from "./routes/activityLogs.js";
 import { router as activityUserRoute } from "./routes/activity_user.js";
 import { mountProductsSkus } from "./products-skus/mount.js";
+import productsCatalogRouter from "./routes/productsCatalog.js";
 import compression from 'compression';
 import fs from "node:fs";
 import path from "node:path";
@@ -41,6 +42,7 @@ app.use("/api/brand-onboarding", authMiddleware, brandOnboardingRoute);
 app.use("/api/activity", authMiddleware, activityRoute);
 app.use("/api/activity-user", authMiddleware, activityUserRoute);
 mountProductsSkus(app, authMiddleware);
+app.use("/api/products", authMiddleware, productsCatalogRouter);
 const publicDir = path.join(process.cwd(), "public");
 app.use(express.static(publicDir));
 app.get("*", (req, res, next) => {
