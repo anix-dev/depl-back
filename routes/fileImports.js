@@ -30,7 +30,10 @@ import {
 } from "../lib/parserLambda.js";
 import jwt from "jsonwebtoken";
 import { authMiddleware } from "../middleware/authMiddleware.js";
-import { normalizeReportTypeForDb } from "../lib/reportTypes.js";
+import {
+  normalizeReportTypeForDb,
+  reportTypeCategoryLabel,
+} from "../lib/reportTypes.js";
 
 export const router = express.Router();
 const pool = getPool();
@@ -294,7 +297,7 @@ function displayStatusFromImport({
     };
   }
 
-  if (o === "BLOCKED") {
+  if (o === "BLOCKED" || s === "BLOCKED") {
     return {
       display_status: "Blocked",
       status_variant: "danger",
@@ -302,7 +305,7 @@ function displayStatusFromImport({
       current_stage: stage,
     };
   }
-  if (o === "REVIEW_REQUIRED") {
+  if (o === "REVIEW_REQUIRED" || s === "REVIEW_REQUIRED") {
     return {
       display_status: "Needs review",
       status_variant: "warning",
@@ -310,7 +313,7 @@ function displayStatusFromImport({
       current_stage: stage,
     };
   }
-  if (o === "READY_FOR_REVIEW") {
+  if (o === "READY_FOR_REVIEW" || s === "READY_FOR_REVIEW") {
     return {
       display_status: "Ready for review",
       status_variant: "success",
@@ -538,14 +541,7 @@ async function resolveFileViewUrl(row) {
 }
 
 function reportTypeCategory(reportType) {
-  const label = String(reportType || "").trim();
-  if (!label) return "Depletion";
-  const upper = label.toUpperCase();
-  if (upper === "DISTRIBUTOR_INVENTORY" || upper === "IMPORTER_INVENTORY") {
-    return "Inventory";
-  }
-  if (/inventory/i.test(label) && !/depletion/i.test(label)) return "Inventory";
-  return "Depletion";
+  return reportTypeCategoryLabel(reportType);
 }
 
 router.get("/", fileImportAuth, async (req, res) => {
