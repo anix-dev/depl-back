@@ -1,22 +1,18 @@
 import express from "express";
 import multer from "multer";
 import { getPool } from "../db.js";
+import { resolveProductCatalogAuth } from "../lib/productCatalogAuth.js";
 import {
-  resolveProductCatalogAuth,
-  isPlatformAdmin,
-  assertBrandScope,
-  catalogAccessPayload,
-} from "../lib/productCatalogAuth.js";
-import {
-  fetchSetupPayload,
-  fetchSkuDetail,
-  saveSkuFromUiBody,
-  softDeleteSku,
-  importCatalogFile,
-  exportCatalogCsv,
-  buildImportTemplateCsv,
-  listImportHistory,
-} from "../products-skus/depletionsCatalogBridge.js";
+  getSetup,
+  getProductDetail,
+  createProduct,
+  updateProduct,
+  deleteProduct,
+  importProductsCsv,
+  getTemplateCsv,
+  exportProductsCsv,
+  getImportHistory,
+} from "../products-skus/referenceCatalogApi.js";
 
 const pool = getPool();
 const router = express.Router();
@@ -42,12 +38,7 @@ router.use(async (req, _res, next) => {
 
 router.get("/setup", async (req, res, next) => {
   try {
-    const brandId = isPlatformAdmin(req.auth) ? null : req.auth.brandId;
-    const payload = await fetchSetupPayload(pool, { brandId });
-    res.json({
-      access: catalogAccessPayload(req.auth),
-      ...payload,
-    });
+    res.json(await getSetup(pool, req.auth));
   } catch (e) {
     next(e);
   }
@@ -56,12 +47,12 @@ router.get("/setup", async (req, res, next) => {
 router.get("/template", (_req, res) => {
   res.set("Content-Type", "text/csv; charset=utf-8");
   res.attachment("depletions_product_import_template.csv");
-  res.send(buildImportTemplateCsv());
+  res.send(getTemplateCsv());
 });
 
 router.get("/export", async (req, res, next) => {
   try {
-    const csv = await exportCatalogCsv(pool, req.auth, req.query);
+    const csv = await exportProductsCsv(pool, req.query, req.auth);
     res.set("Content-Type", "text/csv; charset=utf-8");
     res.attachment("depletions_products_export.csv");
     res.send(csv);
@@ -72,8 +63,7 @@ router.get("/export", async (req, res, next) => {
 
 router.get("/import-history", async (req, res, next) => {
   try {
-    const result = await listImportHistory(pool, req.auth);
-    res.json(result);
+    res.json(await getImportHistory(pool, req.auth));
   } catch (e) {
     next(e);
   }
@@ -85,12 +75,7 @@ router.post("/import", upload.single("file"), async (req, res, next) => {
     if (!/\.csv$/i.test(req.file.originalname)) {
       throw err(422, "Only CSV is supported for product catalog import");
     }
-    const result = await importCatalogFile(
-      pool,
-      req.file.buffer,
-      req.file.originalname,
-      req.auth,
-    );
+    const result = await importProductsCsv(pool, req.file, req.auth);
     res.json(result);
   } catch (e) {
     next(e);
@@ -101,9 +86,7 @@ router.get("/:id", async (req, res, next) => {
   try {
     const id = uid(req.params.id);
     if (!id) throw err(400, "Invalid id");
-    const detail = await fetchSkuDetail(pool, id);
-    assertBrandScope(req.auth, detail.brand_id);
-    res.json(detail);
+    res.json(await getProductDetail(pool, id, req.auth));
   } catch (e) {
     next(e);
   }
@@ -111,14 +94,7 @@ router.get("/:id", async (req, res, next) => {
 
 router.post("/", async (req, res, next) => {
   try {
-    assertBrandScope(req.auth, req.body?.brand_id);
-    const result = await saveSkuFromUiBody(
-      pool,
-      req.body,
-      null,
-      req.auth.userId,
-      req.auth,
-    );
+    const result = await createProduct(pool, req.body, req.auth);
     res.status(201).json(result);
   } catch (e) {
     next(e);
@@ -129,16 +105,7 @@ router.put("/:id", async (req, res, next) => {
   try {
     const id = uid(req.params.id);
     if (!id) throw err(400, "Invalid id");
-    const detail = await fetchSkuDetail(pool, id);
-    assertBrandScope(req.auth, detail.brand_id);
-    assertBrandScope(req.auth, req.body?.brand_id);
-    const result = await saveSkuFromUiBody(
-      pool,
-      req.body,
-      id,
-      req.auth.userId,
-      req.auth,
-    );
+    const result = await updateProduct(pool, id, req.body, req.auth);
     res.json(result);
   } catch (e) {
     next(e);
@@ -149,8 +116,7 @@ router.delete("/:id", async (req, res, next) => {
   try {
     const id = uid(req.params.id);
     if (!id) throw err(400, "Invalid id");
-    const result = await softDeleteSku(pool, id, req.auth.userId, req.auth);
-    res.json(result);
+    res.json(await deleteProduct(pool, id, req.auth));
   } catch (e) {
     next(e);
   }

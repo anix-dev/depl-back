@@ -5,7 +5,7 @@ import {
   createProductLine,
   updateProductLine,
   deleteProductLine,
-} from "../products-skus/depletionsCatalogBridge.js";
+} from "../products-skus/referenceCatalogApi.js";
 
 const pool = getPool();
 const router = express.Router();
@@ -37,8 +37,7 @@ router.put("/:id", async (req, res, next) => {
   try {
     const id = uid(req.params.id);
     if (!id) throw err(400, "Invalid id");
-    const row = await updateProductLine(pool, id, req.body, req.auth);
-    res.json(row);
+    res.json(await updateProductLine(pool, id, req.body, req.auth));
   } catch (e) {
     next(e);
   }
@@ -48,8 +47,7 @@ router.delete("/:id", async (req, res, next) => {
   try {
     const id = uid(req.params.id);
     if (!id) throw err(400, "Invalid id");
-    const row = await deleteProductLine(pool, id, req.auth);
-    res.json(row);
+    res.json(await deleteProductLine(pool, id, req.auth));
   } catch (e) {
     next(e);
   }

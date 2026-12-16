@@ -439,7 +439,8 @@ export async function fetchSetupPayload(pool, { brandId = null } = {}) {
          FROM public.distributor_product_mappings m
          LEFT JOIN public.products p ON p.id=m.product_id
          WHERE m.deleted_at IS NULL AND ($1::bigint IS NULL OR p.brand_id=$1)
-         ORDER BY m.id DESC`,
+         ORDER BY m.id DESC
+         LIMIT 15000`,
         [bid],
       ),
     ]);
