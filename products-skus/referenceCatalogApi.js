@@ -129,7 +129,7 @@ async function lookupBrand(c, brandId) {
 
 async function saveProduct(c, body, auth, productId = null) {
   const b = body || {};
-  const brandId = uid(b.brand_id);
+  let brandId = uid(b.brand_id);
   const code = normalize(b.sku_code);
   const name = normalize(b.name);
   if (!brandId || !code || !name) {
@@ -190,11 +190,11 @@ async function saveProduct(c, body, auth, productId = null) {
     );
     if (!prev) throw err(404, "Product not found");
     scopeAuth(auth, prev.brand_id);
-    if (Number(prev.brand_id) !== brandId) {
-      throw err(
-        422,
-        "Changing a product brand is not supported: create a separate SKU",
-      );
+    // Brand is immutable after create — keeps mappings, relationships, and depletion history consistent.
+    const lockedBrandId = Number(prev.brand_id);
+    if (lockedBrandId !== brandId) {
+      brandId = lockedBrandId;
+      values[0] = lockedBrandId;
     }
     const r = await one(
       c,
