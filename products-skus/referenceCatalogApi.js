@@ -128,6 +128,72 @@ async function lookupBrand(c, brandId) {
   if (!v) throw err(422, "Brand not found or inactive");
 }
 
+/**
+ * Resolve import row brand_code → public.brands.id.
+ * Tries brand_code, then brand_name. Platform admins may auto-create missing brands.
+ */
+export async function resolveBrandForImport(
+  client,
+  brandCode,
+  auth,
+  flags,
+  { autoCreate = true, brandNameHint = "" } = {},
+) {
+  const token = normalize(brandCode);
+  if (!token) return { id: null, created: false };
+
+  const brandActive = flags?.brandsActive ? "AND is_active=TRUE" : "";
+  const findId = async (sql, params) => {
+    const row = await one(client, sql, params);
+    return row?.id != null ? Number(row.id) : null;
+  };
+
+  let id = await findId(
+    `SELECT id FROM public.brands WHERE lower(brand_code)=lower($1) AND deleted_at IS NULL ${brandActive}`,
+    [token],
+  );
+  if (id) return { id, created: false };
+
+  id = await findId(
+    `SELECT id FROM public.brands WHERE lower(brand_name)=lower($1) AND deleted_at IS NULL ${brandActive}`,
+    [token],
+  );
+  if (id) return { id, created: false };
+
+  const hint = normalize(brandNameHint);
+  if (hint && hint.toLowerCase() !== token.toLowerCase()) {
+    id = await findId(
+      `SELECT id FROM public.brands WHERE lower(brand_name)=lower($1) AND deleted_at IS NULL ${brandActive}`,
+      [hint],
+    );
+    if (id) return { id, created: false };
+  }
+
+  if (!autoCreate || !isPlatformAdmin(auth)) {
+    return { id: null, created: false };
+  }
+
+  const code = token.slice(0, 64);
+  const name = (hint || token).slice(0, 255);
+  try {
+    const row = await one(
+      client,
+      `INSERT INTO public.brands(brand_name, brand_code, created_by, updated_by)
+       VALUES($1, $2, $3, $3) RETURNING id`,
+      [name, code, auth.userId],
+    );
+    if (row) return { id: Number(row.id), created: true };
+  } catch (e) {
+    if (!/unique|duplicate/i.test(String(e.message))) throw e;
+  }
+
+  id = await findId(
+    `SELECT id FROM public.brands WHERE lower(brand_code)=lower($1) AND deleted_at IS NULL`,
+    [code],
+  );
+  return { id, created: false };
+}
+
 async function saveProduct(c, body, auth, productId = null) {
   const b = body || {};
   let brandId = uid(b.brand_id);
@@ -630,13 +696,15 @@ export async function persistImportSheetRow(
   flags,
   { existingProductId = null } = {},
 ) {
-  const brandActive = flags.brandsActive ? "AND is_active=TRUE" : "";
-  const b = await one(
+  const resolved = await resolveBrandForImport(
     c,
-    `SELECT id FROM public.brands WHERE lower(brand_code)=lower($1) AND deleted_at IS NULL ${brandActive}`,
-    [normalize(row.brand_code)],
+    row.brand_code,
+    auth,
+    flags,
+    { brandNameHint: row.product_line || row.name },
   );
-  if (!b) throw err(422, "Unknown brand_code");
+  if (!resolved.id) throw err(422, "Unknown brand_code");
+  const b = { id: resolved.id };
   scopeAuth(auth, b.id);
 
   const distCode = normalize(row.distributor_code);

@@ -9,6 +9,7 @@ import {
   TEMPLATE_HEADERS,
   persistImportSheetRow,
   loadColumnFlags,
+  resolveBrandForImport,
   tx,
   catalogBucket,
   s3Client,
@@ -150,7 +151,6 @@ function snapshotsEqual(a, b) {
 }
 
 export async function classifyImportRows(pool, rows, auth, flags) {
-  const brandActive = flags.brandsActive ? "AND is_active=TRUE" : "";
   const seenInFile = new Map();
   const out = [];
 
@@ -174,15 +174,23 @@ export async function classifyImportRows(pool, rows, auth, flags) {
         );
       } else {
         seenInFile.set(key, rowNumber);
-        const brand = await pool.query(
-          `SELECT id FROM public.brands WHERE lower(brand_code)=lower($1) AND deleted_at IS NULL ${brandActive}`,
-          [brandCode],
+        const resolved = await resolveBrandForImport(
+          pool,
+          brandCode,
+          auth,
+          flags,
+          { brandNameHint: normalize(row.product_line) || normalize(row.name) },
         );
-        if (!brand.rows[0]) {
+        if (!resolved.id) {
           disposition = DISPOSITION.ERROR;
-          messages.push("Unknown brand_code");
+          messages.push(
+            "Unknown brand_code (no matching brands.brand_code/brand_name in Depletions)",
+          );
         } else {
-          brandId = Number(brand.rows[0].id);
+          brandId = resolved.id;
+          if (resolved.created) {
+            messages.push(`Brand auto-created for code ${brandCode}`);
+          }
           try {
             assertBrandScope(auth, brandId);
           } catch {

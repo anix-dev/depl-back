@@ -10,6 +10,10 @@ import {
   putDepletionFileToS3,
   S3_BUCKET,
 } from "../lib/depletionUploadS3.js";
+import {
+  loadColumnFlags,
+  resolveBrandForImport,
+} from "./referenceCatalogApi.js";
 
 export const IMPORT_TEMPLATE_HEADERS = [
   "brand_code",
@@ -613,6 +617,7 @@ export async function importCatalogFile(
     importId = rec?.id != null ? Number(rec.id) : null;
   }
 
+  const flags = await loadColumnFlags(pool);
   const distributors = await loadDistributors(pool);
   const states = await loadStates(pool);
   let imported = 0;
@@ -623,11 +628,16 @@ export async function importCatalogFile(
     const row = rows[i];
     try {
       await tx(pool, async (c) => {
-        const b = await one(
+        const resolved = await resolveBrandForImport(
           c,
-          `SELECT id FROM public.brands WHERE lower(brand_code)=lower($1) AND deleted_at IS NULL`,
-          [normalize(row.brand_code)],
+          row.brand_code,
+          auth,
+          flags,
+          {
+            brandNameHint: normalize(row.product_line) || normalize(row.name),
+          },
         );
+        const b = resolved?.id ? { id: resolved.id } : null;
         if (!b) throw err(422, "Unknown brand_code");
         assertBrandScope(auth, b.id);
 
