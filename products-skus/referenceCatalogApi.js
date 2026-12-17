@@ -26,6 +26,31 @@ const uid = (v) =>
 const arr = (v) => (Array.isArray(v) ? v : []);
 const normalize = (s) => String(s ?? "").trim();
 
+async function requireDistributorStateMapping(c, distributorId, stateId) {
+  const sd = await one(
+    c,
+    `SELECT id FROM public.state_distributors WHERE distributor_id=$1 AND state_id=$2 AND deleted_at IS NULL AND COALESCE(is_active,TRUE)=TRUE`,
+    [distributorId, stateId],
+  );
+  if (sd) return sd;
+
+  const labels = await one(
+    c,
+    `SELECT d.distributor_name, s.state_code, s.state_name
+     FROM public.distributors d
+     CROSS JOIN public.states s
+     WHERE d.id=$1 AND s.id=$2`,
+    [distributorId, stateId],
+  );
+  const distName = labels?.distributor_name || "This distributor";
+  const stateLabel =
+    labels?.state_code || labels?.state_name || "the selected state";
+  throw err(
+    422,
+    `${distName} is not set up for ${stateLabel}. Open Distributor Master, edit ${distName}, and add ${stateLabel} to its mapped states. Then save again.`,
+  );
+}
+
 let columnFlags = null;
 
 export async function loadColumnFlags(pool) {
@@ -411,17 +436,7 @@ async function saveProduct(c, body, auth, productId = null) {
     for (const stateId of arr(rel.state_ids || rel.states)) {
       const sid = uid(stateId);
       if (!sid) continue;
-      const sd = await one(
-        c,
-        `SELECT id FROM public.state_distributors WHERE distributor_id=$1 AND state_id=$2 AND deleted_at IS NULL AND COALESCE(is_active,TRUE)=TRUE`,
-        [did, sid],
-      );
-      if (!sd) {
-        throw err(
-          422,
-          `Distributor ${did} is not registered in state ${sid}. Add that state in Distributor Master first.`,
-        );
-      }
+      const sd = await requireDistributorStateMapping(c, did, sid);
       await c.query(
         `INSERT INTO public.brand_distributor_states (brand_distributor_id,state_distributor_id,created_by,updated_by)
          SELECT $1,$2,$3,$3 WHERE NOT EXISTS (
@@ -476,7 +491,7 @@ async function saveProduct(c, body, auth, productId = null) {
         if (!activeCoverage) {
           throw err(
             422,
-            "State is not linked to this brand/distributor. Add coverage before alias",
+            "This state is not authorized for the brand and distributor on this product. Under Distribution & state coverage, select that state for the distributor, save the product, then add the SKU alias.",
           );
         }
       }
@@ -551,7 +566,7 @@ export async function getSetup(pool, auth) {
   const distActive = flags.distributorsActive ? "AND is_active=TRUE" : "";
   const stateActive = flags.statesActive ? "AND is_active=TRUE" : "";
 
-  const [brands, distributors, states, lines, products, relationships, mappings] =
+  const [brands, distributors, states, distStateRows, lines, products, relationships, mappings] =
     await Promise.all([
       pool.query(
         `SELECT id,brand_name,brand_code FROM public.brands WHERE deleted_at IS NULL ${brandActive} AND ($1::bigint IS NULL OR id=$1) ORDER BY brand_name`,
@@ -562,6 +577,12 @@ export async function getSetup(pool, auth) {
       ),
       pool.query(
         `SELECT id,state_code,state_name FROM public.states WHERE deleted_at IS NULL ${stateActive} ORDER BY state_code`,
+      ),
+      pool.query(
+        `SELECT distributor_id, array_agg(DISTINCT state_id) AS state_ids
+         FROM public.state_distributors
+         WHERE deleted_at IS NULL AND COALESCE(is_active, TRUE)=TRUE
+         GROUP BY distributor_id`,
       ),
       pool.query(
         `SELECT id,brand_id,name,status FROM public.product_lines WHERE deleted_at IS NULL AND ($1::bigint IS NULL OR brand_id=$1) ORDER BY name`,
@@ -592,13 +613,23 @@ export async function getSetup(pool, auth) {
       ),
     ]);
 
+  const stateIdsByDistributor = new Map(
+    distStateRows.rows.map((row) => [
+      String(row.distributor_id),
+      (row.state_ids || []).map((id) => String(id)),
+    ]),
+  );
+
   return {
     access: {
       role: auth.role,
       brandId: auth.brandId,
     },
     brands: brands.rows,
-    distributors: distributors.rows,
+    distributors: distributors.rows.map((d) => ({
+      ...d,
+      state_ids: stateIdsByDistributor.get(String(d.id)) || [],
+    })),
     states: states.rows,
     productLines: lines.rows,
     products: products.rows,
