@@ -330,30 +330,39 @@ async function saveProductRow(c, body, userId, productId = null, auth = null) {
       if (stat === "APPROVED" && !platform) {
         throw err(403, "Only Platform Admin can approve mappings");
       }
-      const relation = await one(
+      let relation = await one(
         c,
         `SELECT id FROM public.brand_distributors WHERE brand_id=$1 AND distributor_id=$2 AND deleted_at IS NULL AND status='ACTIVE'`,
         [brandId, dist],
       );
       if (!relation) {
-        throw err(422, "Add brand-distributor relationship before alias");
+        relation = await one(
+          c,
+          `INSERT INTO public.brand_distributors (brand_id,distributor_id,status,created_by,updated_by)
+           VALUES($1,$2,'ACTIVE',$3,$3) RETURNING id`,
+          [brandId, dist, userId],
+        );
       }
       if (state) {
-        const activeCoverage = await one(
+        const sd = await one(
           c,
-          `SELECT 1 FROM public.brand_distributor_states bds
-           INNER JOIN public.state_distributors sd ON sd.id = bds.state_distributor_id
-           WHERE bds.brand_distributor_id = $1 AND bds.deleted_at IS NULL AND bds.is_active = TRUE
-             AND sd.state_id = $2 AND sd.distributor_id = $3 AND sd.deleted_at IS NULL
-             AND COALESCE(sd.is_active, TRUE) = TRUE`,
-          [relation.id, state, dist],
+          `SELECT id FROM public.state_distributors WHERE distributor_id=$1 AND state_id=$2 AND deleted_at IS NULL AND COALESCE(is_active, TRUE)=TRUE`,
+          [dist, state],
         );
-        if (!activeCoverage) {
+        if (!sd) {
           throw err(
             422,
-            "State is not linked to this brand/distributor. Add coverage before alias",
+            "This distributor is not set up for the selected state in Distributor Master.",
           );
         }
+        await c.query(
+          `INSERT INTO public.brand_distributor_states (brand_distributor_id,state_distributor_id,created_by,updated_by)
+           SELECT $1,$2,$3,$3 WHERE NOT EXISTS (
+             SELECT 1 FROM public.brand_distributor_states
+             WHERE brand_distributor_id=$1 AND state_distributor_id=$2 AND deleted_at IS NULL
+           )`,
+          [relation.id, sd.id, userId],
+        );
       }
 
       const current = existing.find((m) => Number(m.id) === Number(a.id));

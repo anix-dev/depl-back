@@ -51,7 +51,242 @@ async function requireDistributorStateMapping(c, distributorId, stateId) {
   );
 }
 
+async function ensureActiveBrandDistributor(c, brandId, distributorId, userId) {
+  let row = await one(
+    c,
+    `SELECT id, status FROM public.brand_distributors
+     WHERE brand_id=$1 AND distributor_id=$2 AND deleted_at IS NULL
+     ORDER BY id LIMIT 1`,
+    [brandId, distributorId],
+  );
+  if (row) {
+    if (String(row.status || "").toUpperCase() !== "ACTIVE") {
+      await c.query(
+        `UPDATE public.brand_distributors SET status='ACTIVE', updated_by=$2, updated_at=NOW() WHERE id=$1`,
+        [row.id, userId],
+      );
+    }
+    return row;
+  }
+  row = await one(
+    c,
+    `INSERT INTO public.brand_distributors (brand_id,distributor_id,status,created_by,updated_by)
+     VALUES($1,$2,'ACTIVE',$3,$3) RETURNING id`,
+    [brandId, distributorId, userId],
+  );
+  return row;
+}
+
+async function ensureBrandDistributorStateLink(
+  c,
+  brandDistributorId,
+  distributorId,
+  stateId,
+  userId,
+) {
+  const sd = await requireDistributorStateMapping(c, distributorId, stateId);
+  await c.query(
+    `INSERT INTO public.brand_distributor_states (brand_distributor_id,state_distributor_id,created_by,updated_by)
+     SELECT $1,$2,$3,$3 WHERE NOT EXISTS (
+       SELECT 1 FROM public.brand_distributor_states
+       WHERE brand_distributor_id=$1 AND state_distributor_id=$2 AND deleted_at IS NULL
+     )`,
+    [brandDistributorId, sd.id, userId],
+  );
+}
+
 let columnFlags = null;
+let distributorMappingColumns = null;
+
+async function loadDistributorMappingColumns(client) {
+  if (distributorMappingColumns) return distributorMappingColumns;
+  const { rows } = await client.query(
+    `
+    SELECT column_name
+    FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'distributor_product_mappings'
+    `,
+  );
+  distributorMappingColumns = new Set(rows.map((r) => r.column_name));
+  return distributorMappingColumns;
+}
+
+function pgErrorToCatalogError(error) {
+  const msg = String(error?.message || "");
+  if (error?.status || error?.statusCode) {
+    const status = error.status || error.statusCode;
+    return { status, message: error.message };
+  }
+  if (/duplicate key|unique constraint/i.test(msg)) {
+    return {
+      status: 409,
+      message:
+        "This distributor already has a SKU alias for that state with the same source code. Use a different source SKU or edit the existing alias.",
+    };
+  }
+  if (/null value.*state_id/i.test(msg)) {
+    return {
+      status: 422,
+      message:
+        "Choose a state for this SKU alias. Each mapping is saved per distributor and state.",
+    };
+  }
+  if (/null value.*source_sku/i.test(msg)) {
+    return {
+      status: 422,
+      message: "Enter the source SKU code from the distributor file.",
+    };
+  }
+  if (/relation .*brand_distributor/i.test(msg)) {
+    return {
+      status: 503,
+      message:
+        "Brand–distributor tables are missing. Ask your administrator to run sql/007_brand_distribution_and_mapping_columns.sql on the database.",
+    };
+  }
+  if (/foreign key/i.test(msg)) {
+    return {
+      status: 422,
+      message:
+        "Invalid distributor, state, or product. Refresh the page and try again.",
+    };
+  }
+  if (/column .* does not exist/i.test(msg)) {
+    return {
+      status: 503,
+      message:
+        "The product catalog database schema is out of date. Run the latest catalog SQL migrations, then try again.",
+    };
+  }
+  return {
+    status: 500,
+    message:
+      "Something went wrong while saving this product. Try again or contact support if it continues.",
+  };
+}
+
+async function persistProductAlias(c, auth, productId, alias, existingRows) {
+  const cols = await loadDistributorMappingColumns(c);
+  const dist = uid(alias.distributor_id);
+  const state = uid(alias.state_id);
+  const sku = normalize(alias.distributor_sku);
+  const sourceName = normalize(alias.distributor_product_name);
+  const stat = normalize(alias.mapping_status || "PENDING");
+  const skuValue = sku || sourceName;
+
+  if (!dist || !skuValue) {
+    throw err(
+      422,
+      "Each SKU alias needs a distributor and a source SKU or product name from the distributor file.",
+    );
+  }
+  if (!state) {
+    throw err(
+      422,
+      "Choose a state for this SKU alias. Mappings are saved per distributor and state.",
+    );
+  }
+  if (!["PENDING", "APPROVED", "REJECTED"].includes(stat)) {
+    throw err(422, "Invalid approval status for this alias.");
+  }
+  if (stat === "APPROVED" && !isPlatformAdmin(auth)) {
+    throw err(403, "Only a platform administrator can approve SKU aliases.");
+  }
+
+  const current = existingRows.find((m) => Number(m.id) === Number(alias.id));
+  const approvedByValue =
+    stat === "APPROVED" ? (current?.approved_by ?? auth.userId) : null;
+  const approvedAtValue =
+    stat === "APPROVED" ? current?.approved_at ?? new Date() : null;
+
+  const sets = ["distributor_id = $1", "state_id = $2"];
+  const params = [dist, state];
+  let p = 3;
+
+  if (cols.has("distributor_sku")) {
+    sets.push(`distributor_sku = $${p}`);
+    params.push(skuValue);
+    p += 1;
+  }
+  if (cols.has("source_sku_code")) {
+    sets.push(`source_sku_code = $${p}`);
+    params.push(skuValue);
+    p += 1;
+  }
+  if (cols.has("distributor_product_name")) {
+    sets.push(`distributor_product_name = $${p}`);
+    params.push(sourceName || null);
+    p += 1;
+  }
+  if (cols.has("source_label")) {
+    sets.push(`source_label = $${p}`);
+    params.push(sourceName || null);
+    p += 1;
+  }
+  if (cols.has("mapping_status")) {
+    sets.push(`mapping_status = $${p}`);
+    params.push(stat);
+    p += 1;
+  }
+  if (cols.has("approved_by")) {
+    sets.push(`approved_by = $${p}`);
+    params.push(approvedByValue);
+    p += 1;
+  }
+  if (cols.has("approved_at")) {
+    sets.push(`approved_at = $${p}`);
+    params.push(approvedAtValue);
+    p += 1;
+  }
+  if (cols.has("updated_by")) {
+    sets.push(`updated_by = $${p}`);
+    params.push(auth.userId);
+    p += 1;
+  }
+
+  if (current) {
+    params.push(current.id);
+    await c.query(
+      `UPDATE public.distributor_product_mappings SET ${sets.join(", ")} WHERE id = $${p}`,
+      params,
+    );
+    return Number(current.id);
+  }
+
+  const insertCols = ["distributor_id", "state_id", "product_id"];
+  const insertVals = ["$1", "$2", "$3"];
+  const insertParams = [dist, state, productId];
+  let i = 4;
+
+  const addCol = (name, val) => {
+    insertCols.push(name);
+    insertVals.push(`$${i}`);
+    insertParams.push(val);
+    i += 1;
+  };
+
+  if (cols.has("distributor_sku")) addCol("distributor_sku", skuValue);
+  if (cols.has("source_sku_code")) addCol("source_sku_code", skuValue);
+  if (cols.has("distributor_product_name")) {
+    addCol("distributor_product_name", sourceName || null);
+  }
+  if (cols.has("source_label")) addCol("source_label", sourceName || null);
+  if (cols.has("mapping_status")) addCol("mapping_status", stat);
+  if (cols.has("approved_by")) addCol("approved_by", approvedByValue);
+  if (cols.has("approved_at")) addCol("approved_at", approvedAtValue);
+  if (cols.has("created_by")) {
+    addCol("created_by", auth.userId);
+    addCol("updated_by", auth.userId);
+  }
+
+  const row = await one(
+    c,
+    `INSERT INTO public.distributor_product_mappings (${insertCols.join(", ")})
+     VALUES (${insertVals.join(", ")}) RETURNING id`,
+    insertParams,
+  );
+  return Number(row.id);
+}
 
 export async function loadColumnFlags(pool) {
   if (columnFlags) return columnFlags;
@@ -420,31 +655,11 @@ async function saveProduct(c, body, auth, productId = null) {
   for (const rel of arr(b.relations)) {
     const did = uid(rel.distributor_id);
     if (!did) throw err(422, "Distributor required for relationship");
-    let row = await one(
-      c,
-      `SELECT id FROM public.brand_distributors WHERE brand_id=$1 AND distributor_id=$2 AND deleted_at IS NULL AND status='ACTIVE' ORDER BY id LIMIT 1`,
-      [brandId, did],
-    );
-    if (!row) {
-      row = await one(
-        c,
-        `INSERT INTO public.brand_distributors (brand_id,distributor_id,status,created_by,updated_by)
-         VALUES($1,$2,'ACTIVE',$3,$3) RETURNING id`,
-        [brandId, did, auth.userId],
-      );
-    }
+    const row = await ensureActiveBrandDistributor(c, brandId, did, auth.userId);
     for (const stateId of arr(rel.state_ids || rel.states)) {
       const sid = uid(stateId);
       if (!sid) continue;
-      const sd = await requireDistributorStateMapping(c, did, sid);
-      await c.query(
-        `INSERT INTO public.brand_distributor_states (brand_distributor_id,state_distributor_id,created_by,updated_by)
-         SELECT $1,$2,$3,$3 WHERE NOT EXISTS (
-           SELECT 1 FROM public.brand_distributor_states
-           WHERE brand_distributor_id=$1 AND state_distributor_id=$2 AND deleted_at IS NULL
-         )`,
-        [row.id, sd.id, auth.userId],
-      );
+      await ensureBrandDistributorStateLink(c, row.id, did, sid, auth.userId);
     }
   }
 
@@ -458,84 +673,24 @@ async function saveProduct(c, body, auth, productId = null) {
     const seen = [];
     for (const a of b.aliases) {
       const dist = uid(a.distributor_id);
-      const state = uid(a.state_id);
-      const sku = normalize(a.distributor_sku);
-      const sourceName = normalize(a.distributor_product_name);
-      const stat = normalize(a.mapping_status || "PENDING");
-      if (!dist || (!sku && !sourceName)) {
-        throw err(422, "Alias requires distributor and source SKU/name");
-      }
-      if (!["PENDING", "APPROVED", "REJECTED"].includes(stat)) {
-        throw err(422, "Invalid mapping status");
-      }
-      if (stat === "APPROVED" && !isPlatformAdmin(auth)) {
-        throw err(403, "Only Platform Admin can approve mappings");
-      }
-      const relation = await one(
+      if (!dist) continue;
+      const relation = await ensureActiveBrandDistributor(
         c,
-        `SELECT id FROM public.brand_distributors WHERE brand_id=$1 AND distributor_id=$2 AND deleted_at IS NULL AND status='ACTIVE'`,
-        [brandId, dist],
+        brandId,
+        dist,
+        auth.userId,
       );
-      if (!relation) {
-        throw err(422, "Add brand-distributor relationship before alias");
-      }
+      const state = uid(a.state_id);
       if (state) {
-        const activeCoverage = await one(
+        await ensureBrandDistributorStateLink(
           c,
-          `SELECT 1 FROM public.brand_distributor_states bds
-           JOIN public.state_distributors sd ON sd.id=bds.state_distributor_id
-           WHERE bds.brand_distributor_id=$1 AND bds.deleted_at IS NULL AND bds.is_active=TRUE
-             AND sd.state_id=$2 AND sd.distributor_id=$3 AND sd.deleted_at IS NULL AND COALESCE(sd.is_active,TRUE)=TRUE`,
-          [relation.id, state, dist],
+          relation.id,
+          dist,
+          state,
+          auth.userId,
         );
-        if (!activeCoverage) {
-          throw err(
-            422,
-            "This state is not authorized for the brand and distributor on this product. Under Distribution & state coverage, select that state for the distributor, save the product, then add the SKU alias.",
-          );
-        }
       }
-      const current = existing.find((m) => Number(m.id) === Number(a.id));
-      if (current) {
-        await c.query(
-          `UPDATE public.distributor_product_mappings SET distributor_id=$1,state_id=$2,distributor_sku=$3,
-           distributor_product_name=$4,mapping_status=$5,
-           approved_by=CASE WHEN $5='APPROVED' THEN COALESCE(approved_by,$6) ELSE NULL END,
-           approved_at=CASE WHEN $5='APPROVED' THEN COALESCE(approved_at,NOW()) ELSE NULL END,
-           updated_by=$6 WHERE id=$7`,
-          [
-            dist,
-            state,
-            sku || null,
-            sourceName || null,
-            stat,
-            auth.userId,
-            current.id,
-          ],
-        );
-        seen.push(Number(current.id));
-      } else {
-        const row = await one(
-          c,
-          `INSERT INTO public.distributor_product_mappings(
-             distributor_id,state_id,product_id,distributor_sku,distributor_product_name,mapping_status,
-             approved_by,approved_at,created_by,updated_by
-           ) VALUES($1,$2,$3,$4,$5,$6,
-             CASE WHEN $6='APPROVED' THEN $7 ELSE NULL END,
-             CASE WHEN $6='APPROVED' THEN NOW() ELSE NULL END,
-             $7,$7) RETURNING id`,
-          [
-            dist,
-            state,
-            id,
-            sku || null,
-            sourceName || null,
-            stat,
-            auth.userId,
-          ],
-        );
-        seen.push(Number(row.id));
-      }
+      seen.push(await persistProductAlias(c, auth, id, a, existing));
     }
     if (existing.length) {
       await c.query(
@@ -666,12 +821,30 @@ export async function getProductDetail(pool, id, auth) {
   return { ...p, aliases: aliases.rows, relations: rel.rows };
 }
 
+export function mapProductCatalogHttpError(error) {
+  return pgErrorToCatalogError(error);
+}
+
 export async function createProduct(pool, body, auth) {
-  return tx(pool, (c) => saveProduct(c, body, auth));
+  try {
+    return await tx(pool, (c) => saveProduct(c, body, auth));
+  } catch (e) {
+    if (e?.status || e?.statusCode) throw e;
+    console.error("[products/catalog save]", e?.message || e);
+    const mapped = pgErrorToCatalogError(e);
+    throw err(mapped.status, mapped.message);
+  }
 }
 
 export async function updateProduct(pool, id, body, auth) {
-  return tx(pool, (c) => saveProduct(c, body, auth, id));
+  try {
+    return await tx(pool, (c) => saveProduct(c, body, auth, id));
+  } catch (e) {
+    if (e?.status || e?.statusCode) throw e;
+    console.error("[products/catalog save]", e?.message || e);
+    const mapped = pgErrorToCatalogError(e);
+    throw err(mapped.status, mapped.message);
+  }
 }
 
 export async function deleteProduct(pool, id, auth) {

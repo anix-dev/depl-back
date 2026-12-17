@@ -13,6 +13,7 @@ import {
   exportProductsCsv,
   fetchProductsForExport,
   getImportHistory,
+  mapProductCatalogHttpError,
 } from "../products-skus/referenceCatalogApi.js";
 import {
   previewProductsImport,
@@ -199,17 +200,8 @@ router.delete("/:id", async (req, res, next) => {
 
 router.use((error, req, res, next) => {
   console.error(error);
-  const status =
-    error.status ||
-    error.statusCode ||
-    (/unique|duplicate key/i.test(error.message)
-      ? 409
-      : /foreign key|check constraint/i.test(error.message)
-        ? 422
-        : 500);
-  res.status(status).json({
-    error: status === 500 ? "Unexpected server error" : error.message,
-  });
+  const mapped = mapProductCatalogHttpError(error);
+  res.status(mapped.status).json({ error: mapped.message });
 });
 
 export default router;
