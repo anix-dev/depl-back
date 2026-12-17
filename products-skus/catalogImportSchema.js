@@ -306,6 +306,29 @@ export function snapshotsEqual(schema, dbSnap, fileSnap, fileHeaderSet) {
   return true;
 }
 
+export function classifyImportFileDuplicate(key, row, schema, seenInFile, rowNumber) {
+  const prior = seenInFile.get(key);
+  if (!prior) return null;
+  const fingerprint = fileContentFingerprint(row, schema);
+  if (prior.fingerprint === fingerprint) {
+    return {
+      disposition: "DUPLICATE_FILE",
+      message: `Duplicate of row ${prior.rowNumber} (identical brand_code + sku_code)`,
+    };
+  }
+  return {
+    disposition: "ERROR",
+    message: `Conflicts with row ${prior.rowNumber} (same brand_code + sku_code with different name, size, pack, or other attributes)`,
+  };
+}
+
+export function rememberImportFileBrandSku(seenInFile, key, row, schema, rowNumber) {
+  seenInFile.set(key, {
+    rowNumber,
+    fingerprint: fileContentFingerprint(row, schema),
+  });
+}
+
 export function fileContentFingerprint(row, schema) {
   const { product, mapping, extra, brandCode } = partitionImportRow(row, schema);
   const norm = {
@@ -321,6 +344,26 @@ export function fileContentFingerprint(row, schema) {
     norm.extra[k] = importOptionalText(v);
   }
   return JSON.stringify(norm);
+}
+
+/** Per-row rules aligned with bulk-import review scenarios (see BULK_IMPORT_RULES.md). */
+const CATALOG_IMPORT_COLUMNS = ["name", "size_value", "units_per_case"];
+
+export function assertCatalogImportFileHeaders(headerList, schema) {
+  const headers = new Set(headerList);
+  if (!headers.has(IMPORT_BRAND_KEY)) {
+    throw Object.assign(new Error(`Missing required column: ${IMPORT_BRAND_KEY}`), {
+      status: 422,
+    });
+  }
+  if (schema?.productColumnNames?.has("sku_code") && !headers.has("sku_code")) {
+    throw Object.assign(new Error("Missing required column: sku_code"), { status: 422 });
+  }
+  for (const col of CATALOG_IMPORT_COLUMNS) {
+    if (schema?.productColumnNames?.has(col) && !headers.has(col)) {
+      throw Object.assign(new Error(`Missing required column: ${col}`), { status: 422 });
+    }
+  }
 }
 
 export function validateImportRow(row, schema, fileHeaders) {
@@ -345,16 +388,30 @@ export function validateImportRow(row, schema, fileHeaders) {
     messages.push("sku_code is required");
   }
 
-  if (headerSet.has("size_value") && importOptionalText(product.size_value)) {
-    const size = Number(product.size_value);
-    if (!Number.isFinite(size) || size <= 0) {
-      messages.push("size_value must be a positive number");
+  if (headerSet.has("name") && !importOptionalText(product.name)) {
+    messages.push("name is required");
+  }
+
+  if (headerSet.has("size_value")) {
+    const sizeText = importOptionalText(product.size_value);
+    if (!sizeText) {
+      messages.push("size_value is required");
+    } else {
+      const size = Number(sizeText);
+      if (!Number.isFinite(size) || size <= 0) {
+        messages.push("size_value must be a positive number");
+      }
     }
   }
-  if (headerSet.has("units_per_case") && importOptionalText(product.units_per_case)) {
-    const pack = Number(product.units_per_case);
-    if (!Number.isFinite(pack) || pack <= 0 || !Number.isInteger(pack)) {
-      messages.push("units_per_case must be a positive integer");
+  if (headerSet.has("units_per_case")) {
+    const packText = importOptionalText(product.units_per_case);
+    if (!packText) {
+      messages.push("units_per_case is required");
+    } else {
+      const pack = Number(packText);
+      if (!Number.isFinite(pack) || pack <= 0 || !Number.isInteger(pack)) {
+        messages.push("units_per_case must be a positive integer");
+      }
     }
   }
   if (headerSet.has("size_unit") && importOptionalText(product.size_unit)) {

@@ -32,3 +32,26 @@ Unique product key: **brand (resolved from `brand_code`) + `sku_code`** within t
 - `created_by` / `updated_by` and `metadata.last_catalog_import_id` record audit on insert/update.
 
 Re-importing the same file with no DB changes should yield all UNCHANGED and **zero** writes on commit.
+
+## Review scenarios (expected status & commit action)
+
+| Scenario | Expected status | On commit |
+|----------|-----------------|-----------|
+| Same brand, SKU, name and all uploaded attributes match DB | **UNCHANGED** | Skip (not selectable) |
+| Same brand + SKU, different product `name` | **UPDATE** | Update name if selected |
+| Same brand + SKU + name, different `size_value` | **UPDATE** | Review & update size if selected |
+| Same brand + SKU + name, different `units_per_case` | **UPDATE** | Review & update pack if selected |
+| Same brand, new SKU | **NEW** | Insert if selected |
+| Same brand + name, different SKU | **NEW** | Insert if selected |
+| Different valid brand, same SKU code | **NEW** | Insert if selected (key is brand + SKU) |
+| Identical row repeated in Excel | **DUPLICATE_FILE** | Skip second and later identical rows |
+| Same brand + SKU repeated with different names in Excel | **ERROR** | Reject conflicting rows |
+| Same brand + SKU repeated with different bottle sizes in Excel | **ERROR** | Reject conflicting rows |
+| `brand_code` not in master brands | **ERROR** | Reject (brands are not auto-created on preview) |
+| `brand_code` missing / empty | **ERROR** | Reject |
+| `sku_code` missing / empty | **ERROR** | Reject |
+| `name` missing / empty | **ERROR** | Reject |
+| Negative or non-numeric `size_value` | **ERROR** | Reject |
+| Missing, negative, or non-integer `units_per_case` | **ERROR** | Reject |
+
+Upload must include columns: `brand_code`, `sku_code`, `name`, `size_value`, `units_per_case` (when those exist on `products`).

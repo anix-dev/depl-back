@@ -16,6 +16,7 @@ import {
 } from "./referenceCatalogApi.js";
 import {
   IMPORT_BRAND_KEY,
+  assertCatalogImportFileHeaders,
   loadCatalogImportSchema,
   partitionImportRow,
   validateImportRow,
@@ -23,6 +24,8 @@ import {
   compareSnapshots,
   snapshotsEqual,
   fileContentFingerprint,
+  classifyImportFileDuplicate,
+  rememberImportFileBrandSku,
   importOptionalText,
 } from "./catalogImportSchema.js";
 import {
@@ -92,12 +95,10 @@ export function parseImportBuffer(buffer, originalname, { schema } = {}) {
 }
 
 function assertRequiredImportHeaders(headerList, schema) {
-  const headers = new Set(headerList);
-  if (!headers.has(IMPORT_BRAND_KEY)) {
-    throw err(422, `Missing required column: ${IMPORT_BRAND_KEY}`);
-  }
-  if (schema?.productColumnNames?.has("sku_code") && !headers.has("sku_code")) {
-    throw err(422, "Missing required column: sku_code");
+  try {
+    assertCatalogImportFileHeaders(headerList, schema);
+  } catch (e) {
+    throw err(e.status || 422, e.message);
   }
 }
 
@@ -188,7 +189,7 @@ async function classifySingleImportRow(
   seenInFile,
   schema,
   fileHeaders,
-  { autoCreateBrand = true } = {},
+  { autoCreateBrand = false } = {},
 ) {
   const { brandCode, product } = partitionImportRow(row, schema);
   const skuCode = normalize(product.sku_code);
@@ -203,20 +204,10 @@ async function classifySingleImportRow(
   const messages = [...shapeErrors];
 
   if (messages.length === 0) {
-    const prior = seenInFile.get(key);
-    if (prior) {
-      const fingerprint = fileContentFingerprint(row, schema);
-      if (prior.fingerprint === fingerprint) {
-        disposition = DISPOSITION.DUPLICATE_FILE;
-        messages.push(
-          `Duplicate of row ${prior.rowNumber} (identical brand_code + sku_code)`,
-        );
-      } else {
-        disposition = DISPOSITION.ERROR;
-        messages.push(
-          `Conflicts with row ${prior.rowNumber} (same brand_code + sku_code, different data)`,
-        );
-      }
+    const dup = classifyImportFileDuplicate(key, row, schema, seenInFile, rowNumber);
+    if (dup) {
+      disposition = dup.disposition;
+      messages.push(dup.message);
     } else {
       const hint =
         importOptionalText(row.product_line) ||
@@ -242,10 +233,7 @@ async function classifySingleImportRow(
           messages.push("Brand not in your scope");
         }
         if (disposition !== DISPOSITION.ERROR) {
-          seenInFile.set(key, {
-            rowNumber,
-            fingerprint: fileContentFingerprint(row, schema),
-          });
+          rememberImportFileBrandSku(seenInFile, key, row, schema, rowNumber);
         }
       }
     }
