@@ -40,7 +40,7 @@ const normalize = (s) => String(s ?? "").trim();
 
 let columnFlags = null;
 
-async function loadColumnFlags(pool) {
+export async function loadColumnFlags(pool) {
   if (columnFlags) return columnFlags;
   const { rows } = await pool.query(
     `
@@ -64,7 +64,7 @@ async function loadColumnFlags(pool) {
   return columnFlags;
 }
 
-function catalogBucket() {
+export function catalogBucket() {
   return (
     process.env.S3_BUCKET ||
     process.env.REQUEST_UPLOAD_S3_BUCKET ||
@@ -74,14 +74,15 @@ function catalogBucket() {
 }
 
 function s3Region() {
+  // Same precedence as lib/depletionUploadS3.js (catalog uses REQUEST_UPLOAD_S3_BUCKET).
   return (
-    process.env.AWS_REGION ||
     process.env.REQUEST_UPLOAD_S3_REGION ||
+    process.env.AWS_REGION ||
     "us-east-2"
   );
 }
 
-function s3Client() {
+export function s3Client() {
   const credentials =
     process.env.AWS_ACCESS_KEY_ID && process.env.AWS_SECRET_ACCESS_KEY
       ? {
@@ -92,7 +93,7 @@ function s3Client() {
   return new S3Client({ region: s3Region(), credentials });
 }
 
-async function tx(pool, fn) {
+export async function tx(pool, fn) {
   const c = await pool.connect();
   try {
     await c.query("BEGIN");
@@ -482,7 +483,7 @@ export function getTemplateCsv() {
   return csvStringify([TEMPLATE_HEADERS]);
 }
 
-export async function exportProductsCsv(pool, query, auth) {
+export async function fetchProductsForExport(pool, query, auth) {
   const bid = isPlatformAdmin(auth)
     ? uid(query.brand_id) || null
     : auth.brandId;
@@ -511,6 +512,11 @@ export async function exportProductsCsv(pool, query, auth) {
     `,
     [bid, st, dist, term],
   );
+  return rows;
+}
+
+export async function exportProductsCsv(pool, query, auth) {
+  const rows = await fetchProductsForExport(pool, query, auth);
   const safe = (v) => {
     const t = String(v ?? "");
     return /^[=+@\-\t\r]/.test(t) ? `'${t}` : t;
@@ -587,91 +593,11 @@ export async function importProductsCsv(pool, file, auth) {
   let failed = 0;
   const failures = [];
   const flags = await loadColumnFlags(pool);
-  const brandActive = flags.brandsActive ? "AND is_active=TRUE" : "";
 
   for (let i = 0; i < rows.length; i++) {
     try {
       await tx(pool, async (c) => {
-        const row = rows[i];
-        const b = await one(
-          c,
-          `SELECT id FROM public.brands WHERE lower(brand_code)=lower($1) AND deleted_at IS NULL ${brandActive}`,
-          [normalize(row.brand_code)],
-        );
-        if (!b) throw err(422, "Unknown brand_code");
-        scopeAuth(auth, b.id);
-
-        const distCode = normalize(row.distributor_code);
-        const stateCode = normalize(row.state_code);
-        const rel = [];
-        const aliases = [];
-        if (distCode) {
-          const d = await one(
-            c,
-            `SELECT id FROM public.distributors WHERE lower(distributor_code)=lower($1) AND deleted_at IS NULL`,
-            [distCode],
-          );
-          if (!d) throw err(422, "Unknown distributor_code");
-          let sid = null;
-          if (stateCode) {
-            const s = await one(
-              c,
-              `SELECT id FROM public.states WHERE state_code=$1 AND deleted_at IS NULL`,
-              [stateCode.toUpperCase()],
-            );
-            if (!s) throw err(422, "Unknown state_code");
-            sid = s.id;
-          }
-          rel.push({ distributor_id: d.id, state_ids: sid ? [sid] : [] });
-          if (normalize(row.source_sku)) {
-            aliases.push({
-              distributor_id: d.id,
-              state_id: sid,
-              distributor_sku: row.source_sku,
-              distributor_product_name: row.source_product_name,
-              mapping_status: "PENDING",
-            });
-          }
-        }
-
-        const lineName = normalize(row.product_line);
-        let lineId = null;
-        if (lineName) {
-          let line = await one(
-            c,
-            `SELECT id FROM public.product_lines WHERE brand_id=$1 AND lower(name)=lower($2) AND deleted_at IS NULL`,
-            [b.id, lineName],
-          );
-          if (!line) {
-            line = await one(
-              c,
-              `INSERT INTO public.product_lines(brand_id,name,created_by,updated_by) VALUES($1,$2,$3,$3) RETURNING id`,
-              [b.id, lineName, auth.userId],
-            );
-          }
-          lineId = line.id;
-        }
-
-        await saveProduct(
-          c,
-          {
-            brand_id: b.id,
-            product_line_id: lineId,
-            sku_code: row.sku_code,
-            name: row.name,
-            description: row.description,
-            size_value: row.size_value || null,
-            size_unit: row.size_unit || "ML",
-            units_per_case: row.units_per_case || null,
-            upc_code: row.upc_code,
-            scc_code: row.scc_code,
-            inventory_label: row.inventory_label || "Trackable Inventory",
-            status: row.status || "ACTIVE",
-            relations: rel,
-            aliases,
-          },
-          auth,
-        );
+        await persistImportSheetRow(c, rows[i], auth, flags);
       });
       imported++;
     } catch (e) {
@@ -695,6 +621,106 @@ export async function importProductsCsv(pool, file, auth) {
     failures,
     s3Key: key,
   };
+}
+
+export async function persistImportSheetRow(
+  c,
+  row,
+  auth,
+  flags,
+  { existingProductId = null } = {},
+) {
+  const brandActive = flags.brandsActive ? "AND is_active=TRUE" : "";
+  const b = await one(
+    c,
+    `SELECT id FROM public.brands WHERE lower(brand_code)=lower($1) AND deleted_at IS NULL ${brandActive}`,
+    [normalize(row.brand_code)],
+  );
+  if (!b) throw err(422, "Unknown brand_code");
+  scopeAuth(auth, b.id);
+
+  const distCode = normalize(row.distributor_code);
+  const stateCode = normalize(row.state_code);
+  const rel = [];
+  const aliases = [];
+  if (distCode) {
+    const d = await one(
+      c,
+      `SELECT id FROM public.distributors WHERE lower(distributor_code)=lower($1) AND deleted_at IS NULL`,
+      [distCode],
+    );
+    if (!d) throw err(422, "Unknown distributor_code");
+    let sid = null;
+    if (stateCode) {
+      const s = await one(
+        c,
+        `SELECT id FROM public.states WHERE state_code=$1 AND deleted_at IS NULL`,
+        [stateCode.toUpperCase()],
+      );
+      if (!s) throw err(422, "Unknown state_code");
+      sid = s.id;
+    }
+    rel.push({ distributor_id: d.id, state_ids: sid ? [sid] : [] });
+    if (normalize(row.source_sku)) {
+      aliases.push({
+        distributor_id: d.id,
+        state_id: sid,
+        distributor_sku: row.source_sku,
+        distributor_product_name: row.source_product_name,
+        mapping_status: "PENDING",
+      });
+    }
+  }
+
+  const lineName = normalize(row.product_line);
+  let lineId = null;
+  if (lineName) {
+    let line = await one(
+      c,
+      `SELECT id FROM public.product_lines WHERE brand_id=$1 AND lower(name)=lower($2) AND deleted_at IS NULL`,
+      [b.id, lineName],
+    );
+    if (!line) {
+      line = await one(
+        c,
+        `INSERT INTO public.product_lines(brand_id,name,created_by,updated_by) VALUES($1,$2,$3,$3) RETURNING id`,
+        [b.id, lineName, auth.userId],
+      );
+    }
+    lineId = line.id;
+  }
+
+  let productId = existingProductId ? uid(existingProductId) : null;
+  if (!productId) {
+    const existing = await one(
+      c,
+      `SELECT id FROM public.products WHERE brand_id=$1 AND lower(sku_code)=lower($2) AND deleted_at IS NULL`,
+      [b.id, normalize(row.sku_code)],
+    );
+    if (existing) productId = Number(existing.id);
+  }
+
+  return saveProduct(
+    c,
+    {
+      brand_id: b.id,
+      product_line_id: lineId,
+      sku_code: row.sku_code,
+      name: row.name,
+      description: row.description,
+      size_value: row.size_value || null,
+      size_unit: row.size_unit || "ML",
+      units_per_case: row.units_per_case || null,
+      upc_code: row.upc_code,
+      scc_code: row.scc_code,
+      inventory_label: row.inventory_label || "Trackable Inventory",
+      status: row.status || "ACTIVE",
+      relations: rel,
+      aliases,
+    },
+    auth,
+    productId,
+  );
 }
 
 export async function createProductLine(pool, body, auth) {

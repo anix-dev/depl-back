@@ -11,8 +11,16 @@ import {
   importProductsCsv,
   getTemplateCsv,
   exportProductsCsv,
+  fetchProductsForExport,
   getImportHistory,
 } from "../products-skus/referenceCatalogApi.js";
+import {
+  previewProductsImport,
+  commitProductsImport,
+  cancelProductsImport,
+  buildTemplateXlsx,
+  rowsToXlsxBuffer,
+} from "../products-skus/productCatalogBulkImport.js";
 
 const pool = getPool();
 const router = express.Router();
@@ -44,7 +52,16 @@ router.get("/setup", async (req, res, next) => {
   }
 });
 
-router.get("/template", (_req, res) => {
+router.get("/template", (req, res) => {
+  if (String(req.query.format || "").toLowerCase() === "xlsx") {
+    res.set(
+      "Content-Type",
+      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    );
+    res.attachment("depletions_product_import_template.xlsx");
+    res.send(buildTemplateXlsx());
+    return;
+  }
   res.set("Content-Type", "text/csv; charset=utf-8");
   res.attachment("depletions_product_import_template.csv");
   res.send(getTemplateCsv());
@@ -52,6 +69,16 @@ router.get("/template", (_req, res) => {
 
 router.get("/export", async (req, res, next) => {
   try {
+    if (String(req.query.format || "").toLowerCase() === "xlsx") {
+      const rows = await fetchProductsForExport(pool, req.query, req.auth);
+      res.set(
+        "Content-Type",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      );
+      res.attachment("depletions_products_export.xlsx");
+      res.send(rowsToXlsxBuffer(rows));
+      return;
+    }
     const csv = await exportProductsCsv(pool, req.query, req.auth);
     res.set("Content-Type", "text/csv; charset=utf-8");
     res.attachment("depletions_products_export.csv");
@@ -69,11 +96,55 @@ router.get("/import-history", async (req, res, next) => {
   }
 });
 
+router.post("/import/preview", upload.single("file"), async (req, res, next) => {
+  try {
+    if (!req.file) throw err(422, "File missing");
+    if (!/\.(csv|xlsx|xls)$/i.test(req.file.originalname)) {
+      throw err(422, "Upload Excel (.xlsx) or CSV using the product template columns");
+    }
+    res.json(await previewProductsImport(pool, req.file, req.auth));
+  } catch (e) {
+    next(e);
+  }
+});
+
+router.post("/import/:importId/commit", async (req, res, next) => {
+  try {
+    const importId = uid(req.params.importId);
+    if (!importId) throw err(400, "Invalid import id");
+    res.json(await commitProductsImport(pool, importId, req.body, req.auth));
+  } catch (e) {
+    next(e);
+  }
+});
+
+router.post("/import/:importId/cancel", async (req, res, next) => {
+  try {
+    const importId = uid(req.params.importId);
+    if (!importId) throw err(400, "Invalid import id");
+    res.json(await cancelProductsImport(pool, importId, req.auth));
+  } catch (e) {
+    next(e);
+  }
+});
+
+/** @deprecated Use POST /import/preview then /import/:id/commit */
 router.post("/import", upload.single("file"), async (req, res, next) => {
   try {
-    if (!req.file) throw err(422, "CSV file missing");
+    if (!req.file) throw err(422, "File missing");
+    if (/\.(xlsx|xls)$/i.test(req.file.originalname)) {
+      const preview = await previewProductsImport(pool, req.file, req.auth);
+      const result = await commitProductsImport(
+        pool,
+        preview.importId,
+        { includeNew: true, includeUpdates: true },
+        req.auth,
+      );
+      res.json({ ...result, preview: preview.summary });
+      return;
+    }
     if (!/\.csv$/i.test(req.file.originalname)) {
-      throw err(422, "Only CSV is supported for product catalog import");
+      throw err(422, "Upload Excel (.xlsx) or CSV");
     }
     const result = await importProductsCsv(pool, req.file, req.auth);
     res.json(result);
