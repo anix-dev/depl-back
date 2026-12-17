@@ -10,6 +10,7 @@ import {
   persistImportSheetRow,
   loadColumnFlags,
   resolveBrandForImport,
+  sanitizeImportRaw,
   tx,
   catalogBucket,
   s3Client,
@@ -247,10 +248,12 @@ export async function classifyImportRows(pool, rows, auth, flags) {
       status: normalize(row.status || "ACTIVE").toUpperCase(),
       existingProductId,
       messages,
-      raw: TEMPLATE_HEADERS.reduce((acc, h) => {
-        acc[h] = row[h] ?? "";
-        return acc;
-      }, {}),
+      raw: sanitizeImportRaw(
+        TEMPLATE_HEADERS.reduce((acc, h) => {
+          acc[h] = row[h] ?? "";
+          return acc;
+        }, {}),
+      ),
     });
   }
 
@@ -443,7 +446,7 @@ export async function commitProductsImport(pool, importId, body, auth) {
   for (const item of toApply) {
     try {
       await tx(pool, async (c) => {
-        await persistImportSheetRow(c, item.raw, auth, flags, {
+        await persistImportSheetRow(c, sanitizeImportRaw(item.raw), auth, flags, {
           existingProductId: item.existingProductId || null,
         });
       });

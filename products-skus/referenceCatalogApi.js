@@ -194,6 +194,57 @@ export async function resolveBrandForImport(
   return { id, created: false };
 }
 
+const OPTIONAL_IMPORT_EMPTY = new Set([
+  "null",
+  "undefined",
+  "n/a",
+  "na",
+  "none",
+  "-",
+  "—",
+  "#n/a",
+]);
+
+/** Excel/CSV placeholder → treat as empty (optional mapping columns). */
+export function importOptionalText(value) {
+  const t = normalize(value);
+  if (!t) return "";
+  if (OPTIONAL_IMPORT_EMPTY.has(t.toLowerCase())) return "";
+  return t;
+}
+
+export function sanitizeImportRaw(row) {
+  if (!row || typeof row !== "object") return {};
+  return {
+    ...row,
+    distributor_code: importOptionalText(row.distributor_code),
+    state_code: importOptionalText(row.state_code),
+    source_sku: importOptionalText(row.source_sku),
+    source_product_name: importOptionalText(row.source_product_name),
+    product_line: importOptionalText(row.product_line),
+  };
+}
+
+export async function lookupDistributorForImport(client, distCode) {
+  const token = importOptionalText(distCode);
+  if (!token) return null;
+  const row = await one(
+    client,
+    `
+    SELECT id FROM public.distributors
+    WHERE deleted_at IS NULL
+      AND (
+        lower(distributor_code) = lower($1)
+        OR lower(distributor_name) = lower($1)
+      )
+    ORDER BY id
+    LIMIT 1
+    `,
+    [token],
+  );
+  return row?.id != null ? Number(row.id) : null;
+}
+
 async function saveProduct(c, body, auth, productId = null) {
   const b = body || {};
   let brandId = uid(b.brand_id);
@@ -696,6 +747,8 @@ export async function persistImportSheetRow(
   flags,
   { existingProductId = null } = {},
 ) {
+  row = sanitizeImportRaw(row);
+
   const resolved = await resolveBrandForImport(
     c,
     row.brand_code,
@@ -707,36 +760,45 @@ export async function persistImportSheetRow(
   const b = { id: resolved.id };
   scopeAuth(auth, b.id);
 
-  const distCode = normalize(row.distributor_code);
-  const stateCode = normalize(row.state_code);
+  const distCode = importOptionalText(row.distributor_code);
+  const stateCode = importOptionalText(row.state_code);
   const rel = [];
   const aliases = [];
   if (distCode) {
-    const d = await one(
-      c,
-      `SELECT id FROM public.distributors WHERE lower(distributor_code)=lower($1) AND deleted_at IS NULL`,
-      [distCode],
-    );
-    if (!d) throw err(422, "Unknown distributor_code");
-    let sid = null;
-    if (stateCode) {
-      const s = await one(
-        c,
-        `SELECT id FROM public.states WHERE state_code=$1 AND deleted_at IS NULL`,
-        [stateCode.toUpperCase()],
-      );
-      if (!s) throw err(422, "Unknown state_code");
-      sid = s.id;
-    }
-    rel.push({ distributor_id: d.id, state_ids: sid ? [sid] : [] });
-    if (normalize(row.source_sku)) {
-      aliases.push({
-        distributor_id: d.id,
-        state_id: sid,
-        distributor_sku: row.source_sku,
-        distributor_product_name: row.source_product_name,
-        mapping_status: "PENDING",
-      });
+    const distributorId = await lookupDistributorForImport(c, distCode);
+    if (!distributorId) {
+      const hasAlias =
+        importOptionalText(row.source_sku) ||
+        importOptionalText(row.source_product_name);
+      if (hasAlias) {
+        throw err(
+          422,
+          `Unknown distributor_code (${distCode}); fix the sheet or clear source_sku columns`,
+        );
+      }
+      // Product-only import (Helmsman export): skip optional distributor mapping.
+    } else {
+      let sid = null;
+      if (stateCode) {
+        const s = await one(
+          c,
+          `SELECT id FROM public.states WHERE state_code=$1 AND deleted_at IS NULL`,
+          [stateCode.toUpperCase()],
+        );
+        if (!s) throw err(422, "Unknown state_code");
+        sid = s.id;
+      }
+      rel.push({ distributor_id: distributorId, state_ids: sid ? [sid] : [] });
+      const sourceSku = importOptionalText(row.source_sku);
+      if (sourceSku) {
+        aliases.push({
+          distributor_id: distributorId,
+          state_id: sid,
+          distributor_sku: sourceSku,
+          distributor_product_name: importOptionalText(row.source_product_name),
+          mapping_status: "PENDING",
+        });
+      }
     }
   }
 

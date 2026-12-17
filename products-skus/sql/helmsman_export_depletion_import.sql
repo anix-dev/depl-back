@@ -84,10 +84,11 @@ SELECT
   NULLIF(BTRIM(w.scc_code), '') AS scc_code,
   NULLIF(BTRIM(w.inventory_label), '') AS inventory_label,
   'ACTIVE' AS status,
-  NULL::text AS distributor_code,
-  NULL::text AS state_code,
-  NULL::text AS source_sku,
-  NULL::text AS source_product_name
+  -- Leave blank for product-only import (no distributor mappings on commit):
+  ''::text AS distributor_code,
+  ''::text AS state_code,
+  ''::text AS source_sku,
+  ''::text AS source_product_name
 FROM with_unit w
 WHERE w.size_unit_norm IS NOT NULL
 ORDER BY brand_code, sku_code, name;

@@ -11,8 +11,11 @@ import {
   S3_BUCKET,
 } from "../lib/depletionUploadS3.js";
 import {
+  importOptionalText,
   loadColumnFlags,
+  lookupDistributorForImport,
   resolveBrandForImport,
+  sanitizeImportRaw,
 } from "./referenceCatalogApi.js";
 
 export const IMPORT_TEMPLATE_HEADERS = [
@@ -618,14 +621,13 @@ export async function importCatalogFile(
   }
 
   const flags = await loadColumnFlags(pool);
-  const distributors = await loadDistributors(pool);
   const states = await loadStates(pool);
   let imported = 0;
   let failed = 0;
   const failures = [];
 
   for (let i = 0; i < rows.length; i++) {
-    const row = rows[i];
+    const row = sanitizeImportRaw(rows[i]);
     try {
       await tx(pool, async (c) => {
         const resolved = await resolveBrandForImport(
@@ -641,48 +643,48 @@ export async function importCatalogFile(
         if (!b) throw err(422, "Unknown brand_code");
         assertBrandScope(auth, b.id);
 
-        const distCode = normalize(row.distributor_code);
-        const stateCode = normalize(row.state_code);
+        const distCode = importOptionalText(row.distributor_code);
+        const stateCode = importOptionalText(row.state_code);
         const rel = [];
         const aliases = [];
         if (distCode) {
-          const d =
-            distributors.find(
-              (x) =>
-                normalize(x.distributor_code).toLowerCase() ===
-                  distCode.toLowerCase() ||
-                normalize(x.distributor_name).toLowerCase() ===
-                  distCode.toLowerCase(),
-            ) ||
-            (await one(
-              c,
-              `SELECT id FROM public.distributors WHERE lower(distributor_code)=lower($1) AND deleted_at IS NULL`,
-              [distCode],
-            ));
-          const did = d?.id != null ? Number(d.id) : null;
-          if (!did) throw err(422, "Unknown distributor_code");
-
-          let sid = null;
-          if (stateCode) {
-            const s =
-              states.find((x) => x.state_code === stateCode.toUpperCase()) ||
-              (await one(
-                c,
-                `SELECT id FROM public.states WHERE state_code=$1 AND deleted_at IS NULL`,
-                [stateCode.toUpperCase()],
-              ));
-            if (!s?.id) throw err(422, "Unknown state_code");
-            sid = Number(s.id);
-          }
-          rel.push({ distributor_id: did, state_ids: sid ? [sid] : [] });
-          if (normalize(row.source_sku)) {
-            aliases.push({
-              distributor_id: did,
-              state_id: sid,
-              distributor_sku: row.source_sku,
-              distributor_product_name: row.source_product_name,
-              mapping_status: "PENDING",
-            });
+          const did = await lookupDistributorForImport(c, distCode);
+          if (!did) {
+            const hasAlias =
+              importOptionalText(row.source_sku) ||
+              importOptionalText(row.source_product_name);
+            if (hasAlias) {
+              throw err(
+                422,
+                `Unknown distributor_code (${distCode}); fix the sheet or clear source_sku columns`,
+              );
+            }
+          } else {
+            let sid = null;
+            if (stateCode) {
+              const s =
+                states.find((x) => x.state_code === stateCode.toUpperCase()) ||
+                (await one(
+                  c,
+                  `SELECT id FROM public.states WHERE state_code=$1 AND deleted_at IS NULL`,
+                  [stateCode.toUpperCase()],
+                ));
+              if (!s?.id) throw err(422, "Unknown state_code");
+              sid = Number(s.id);
+            }
+            rel.push({ distributor_id: did, state_ids: sid ? [sid] : [] });
+            const sourceSku = importOptionalText(row.source_sku);
+            if (sourceSku) {
+              aliases.push({
+                distributor_id: did,
+                state_id: sid,
+                distributor_sku: sourceSku,
+                distributor_product_name: importOptionalText(
+                  row.source_product_name,
+                ),
+                mapping_status: "PENDING",
+              });
+            }
           }
         }
 
