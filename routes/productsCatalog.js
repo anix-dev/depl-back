@@ -52,19 +52,23 @@ router.get("/setup", async (req, res, next) => {
   }
 });
 
-router.get("/template", (req, res) => {
-  if (String(req.query.format || "").toLowerCase() === "xlsx") {
-    res.set(
-      "Content-Type",
-      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    );
-    res.attachment("depletions_product_import_template.xlsx");
-    res.send(buildTemplateXlsx());
-    return;
+router.get("/template", async (req, res, next) => {
+  try {
+    if (String(req.query.format || "").toLowerCase() === "xlsx") {
+      res.set(
+        "Content-Type",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      );
+      res.attachment("depletions_product_import_template.xlsx");
+      res.send(await buildTemplateXlsx(pool));
+      return;
+    }
+    res.set("Content-Type", "text/csv; charset=utf-8");
+    res.attachment("depletions_product_import_template.csv");
+    res.send(await getTemplateCsv(pool));
+  } catch (e) {
+    next(e);
   }
-  res.set("Content-Type", "text/csv; charset=utf-8");
-  res.attachment("depletions_product_import_template.csv");
-  res.send(getTemplateCsv());
 });
 
 router.get("/export", async (req, res, next) => {
@@ -76,7 +80,7 @@ router.get("/export", async (req, res, next) => {
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
       );
       res.attachment("depletions_products_export.xlsx");
-      res.send(rowsToXlsxBuffer(rows));
+      res.send(await rowsToXlsxBuffer(pool, rows));
       return;
     }
     const csv = await exportProductsCsv(pool, req.query, req.auth);

@@ -12,24 +12,12 @@ import {
   catalogAccessPayload,
 } from "../lib/productCatalogAuth.js";
 
-export const TEMPLATE_HEADERS = [
-  "brand_code",
-  "sku_code",
-  "name",
-  "description",
-  "product_line",
-  "size_value",
-  "size_unit",
-  "units_per_case",
-  "upc_code",
-  "scc_code",
-  "inventory_label",
-  "status",
-  "distributor_code",
-  "state_code",
-  "source_sku",
-  "source_product_name",
-];
+import {
+  IMPORT_BRAND_KEY,
+  loadCatalogImportSchema,
+  partitionImportRow,
+  normalizeImportCell,
+} from "./catalogImportSchema.js";
 
 const err = (code, message) =>
   Object.assign(new Error(message), { status: code });
@@ -215,14 +203,85 @@ export function importOptionalText(value) {
 
 export function sanitizeImportRaw(row) {
   if (!row || typeof row !== "object") return {};
-  return {
-    ...row,
-    distributor_code: importOptionalText(row.distributor_code),
-    state_code: importOptionalText(row.state_code),
-    source_sku: importOptionalText(row.source_sku),
-    source_product_name: importOptionalText(row.source_product_name),
-    product_line: importOptionalText(row.product_line),
-  };
+  const out = {};
+  for (const [k, v] of Object.entries(row)) {
+    out[k] = typeof v === "string" || v == null ? importOptionalText(v) : v;
+  }
+  return out;
+}
+
+async function resolveFkImportToken(c, resolver, token) {
+  if (!token || !resolver?.refTable) return null;
+  const row = await one(
+    c,
+    `
+    SELECT ${resolver.refColumn} AS id
+    FROM public.${resolver.refTable}
+    WHERE deleted_at IS NULL AND lower(${resolver.importKey}) = lower($1)
+    LIMIT 1
+    `,
+    [token],
+  );
+  return row?.id != null ? Number(row.id) : null;
+}
+
+async function resolveProductLineIdFromImport(
+  c,
+  schema,
+  brandId,
+  row,
+  product,
+  prevProduct,
+  isUpdate,
+) {
+  const pl = schema.productLineResolver;
+  if (schema.productColumnNames.has("product_line_id")) {
+    const direct = importOptionalText(product.product_line_id);
+    if (direct && uid(direct)) return uid(direct);
+  }
+  if (!pl?.refTable || !pl.labelColumn) {
+    return isUpdate && prevProduct?.product_line_id != null
+      ? Number(prevProduct.product_line_id)
+      : null;
+  }
+  let lineLabel = "";
+  for (const [k, v] of Object.entries(row)) {
+    const key = String(k).toLowerCase();
+    if (key === "product_line" || key === pl.labelColumn) {
+      lineLabel = importOptionalText(v);
+      if (lineLabel) break;
+    }
+  }
+  if (!lineLabel) {
+    return isUpdate && prevProduct?.product_line_id != null
+      ? Number(prevProduct.product_line_id)
+      : null;
+  }
+  const found = await one(
+    c,
+    `
+    SELECT id FROM public.${pl.refTable}
+    WHERE deleted_at IS NULL AND lower(${pl.labelColumn}) = lower($1)
+    LIMIT 1
+    `,
+    [lineLabel],
+  );
+  if (found?.id) return Number(found.id);
+  return isUpdate && prevProduct?.product_line_id != null
+    ? Number(prevProduct.product_line_id)
+    : null;
+}
+
+function castImportValue(normalized, colMeta) {
+  if (normalized === "") return null;
+  if (!colMeta) return normalized;
+  if (["integer", "bigint", "smallint"].includes(colMeta.dataType)) {
+    return Number(normalized);
+  }
+  if (["numeric", "double precision", "real"].includes(colMeta.dataType)) {
+    return Number(normalized);
+  }
+  return normalized;
 }
 
 export async function lookupDistributorForImport(client, distCode) {
@@ -374,7 +433,7 @@ async function saveProduct(c, body, auth, productId = null) {
     }
   }
 
-  if (Array.isArray(b.aliases)) {
+  if (Array.isArray(b.aliases) && b.aliases.length > 0) {
     const existing = (
       await c.query(
         `SELECT * FROM public.distributor_product_mappings WHERE product_id=$1 AND deleted_at IS NULL FOR UPDATE`,
@@ -470,6 +529,16 @@ async function saveProduct(c, body, auth, productId = null) {
         [id, auth.userId, seen],
       );
     }
+  }
+
+  if (b.catalog_import_id != null && id) {
+    await c.query(
+      `UPDATE public.products SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object(
+         'last_catalog_import_id', to_jsonb($2::bigint),
+         'last_catalog_import_at', to_jsonb(NOW()::text)
+       ) WHERE id=$1`,
+      [id, Number(b.catalog_import_id)],
+    );
   }
 
   return { id };
@@ -596,8 +665,9 @@ export async function deleteProduct(pool, id, auth) {
   });
 }
 
-export function getTemplateCsv() {
-  return csvStringify([TEMPLATE_HEADERS]);
+export async function getTemplateCsv(pool) {
+  const schema = await loadCatalogImportSchema(pool);
+  return csvStringify([schema.templateHeaders]);
 }
 
 export async function fetchProductsForExport(pool, query, auth) {
@@ -638,9 +708,14 @@ export async function exportProductsCsv(pool, query, auth) {
     const t = String(v ?? "");
     return /^[=+@\-\t\r]/.test(t) ? `'${t}` : t;
   };
+  const schema = await loadCatalogImportSchema(pool);
+  const headers =
+    rows.length > 0
+      ? [...new Set([...schema.templateHeaders, ...Object.keys(rows[0])])]
+      : schema.templateHeaders;
   return csvStringify([
-    TEMPLATE_HEADERS,
-    ...rows.map((row) => TEMPLATE_HEADERS.map((h) => safe(row[h]))),
+    headers,
+    ...rows.map((row) => headers.map((h) => safe(row[h]))),
   ]);
 }
 
@@ -745,112 +820,140 @@ export async function persistImportSheetRow(
   row,
   auth,
   flags,
-  { existingProductId = null } = {},
+  { existingProductId = null, importId = null, schema = null, fileHeaders = null } = {},
 ) {
   row = sanitizeImportRaw(row);
+  if (!schema) schema = await loadCatalogImportSchema(c);
 
-  const resolved = await resolveBrandForImport(
-    c,
-    row.brand_code,
-    auth,
-    flags,
-    { brandNameHint: row.product_line || row.name },
-  );
-  if (!resolved.id) throw err(422, "Unknown brand_code");
-  const b = { id: resolved.id };
-  scopeAuth(auth, b.id);
+  const { brandCode, product, mapping } = partitionImportRow(row, schema);
+  const resolved = await resolveBrandForImport(c, brandCode, auth, flags, {
+    autoCreate: false,
+    brandNameHint:
+      importOptionalText(product.name) || importOptionalText(row.product_line),
+  });
+  if (!resolved.id) throw err(422, `Unknown ${schema.brandKey}`);
+  const brandId = resolved.id;
+  scopeAuth(auth, brandId);
 
-  const distCode = importOptionalText(row.distributor_code);
-  const stateCode = importOptionalText(row.state_code);
-  const rel = [];
-  const aliases = [];
-  if (distCode) {
-    const distributorId = await lookupDistributorForImport(c, distCode);
-    if (!distributorId) {
-      const hasAlias =
-        importOptionalText(row.source_sku) ||
-        importOptionalText(row.source_product_name);
-      if (hasAlias) {
+  const headerSet =
+    fileHeaders ||
+    new Set([...Object.keys(row), ...schema.productColumnNames, schema.brandKey]);
+
+  const fkIds = {};
+  for (const resolver of schema.mappingFkResolvers) {
+    if (!headerSet.has(resolver.importKey)) continue;
+    const token = importOptionalText(row[resolver.importKey]);
+    if (!token) continue;
+    let id = await resolveFkImportToken(c, resolver, token);
+    if (!id && resolver.refTable === "distributors") {
+      id = await lookupDistributorForImport(c, token);
+    }
+    if (!id) {
+      const hasMappingData = schema.mappingColumns.some(
+        (col) => importOptionalText(mapping[col.name]),
+      );
+      if (hasMappingData) {
         throw err(
           422,
-          `Unknown distributor_code (${distCode}); fix the sheet or clear source_sku columns`,
+          `Unknown ${resolver.importKey}; fix the sheet or clear mapping columns`,
         );
       }
-      // Product-only import (Helmsman export): skip optional distributor mapping.
-    } else {
-      let sid = null;
-      if (stateCode) {
-        const s = await one(
-          c,
-          `SELECT id FROM public.states WHERE state_code=$1 AND deleted_at IS NULL`,
-          [stateCode.toUpperCase()],
-        );
-        if (!s) throw err(422, "Unknown state_code");
-        sid = s.id;
-      }
-      rel.push({ distributor_id: distributorId, state_ids: sid ? [sid] : [] });
-      const sourceSku = importOptionalText(row.source_sku);
-      if (sourceSku) {
-        aliases.push({
-          distributor_id: distributorId,
-          state_id: sid,
-          distributor_sku: sourceSku,
-          distributor_product_name: importOptionalText(row.source_product_name),
-          mapping_status: "PENDING",
-        });
-      }
+      continue;
     }
+    fkIds[resolver.fkColumn] = id;
   }
 
-  const lineName = normalize(row.product_line);
-  let lineId = null;
-  if (lineName) {
-    let line = await one(
-      c,
-      `SELECT id FROM public.product_lines WHERE brand_id=$1 AND lower(name)=lower($2) AND deleted_at IS NULL`,
-      [b.id, lineName],
-    );
-    if (!line) {
-      line = await one(
-        c,
-        `INSERT INTO public.product_lines(brand_id,name,created_by,updated_by) VALUES($1,$2,$3,$3) RETURNING id`,
-        [b.id, lineName, auth.userId],
-      );
+  const rel = [];
+  const aliases = [];
+  const distributorId = fkIds.distributor_id;
+  if (distributorId) {
+    const stateId = fkIds.state_id ?? null;
+    rel.push({ distributor_id: distributorId, state_ids: stateId ? [stateId] : [] });
+    const aliasPayload = { distributor_id: distributorId, state_id: stateId };
+    let hasAliasField = false;
+    for (const col of schema.mappingColumns) {
+      if (col.name === "product_id" || col.name === "distributor_id" || col.name === "state_id") {
+        continue;
+      }
+      const val = importOptionalText(mapping[col.name]);
+      if (!val) continue;
+      hasAliasField = true;
+      aliasPayload[col.name] = val;
     }
-    lineId = line.id;
+    if (hasAliasField) {
+      if (!aliasPayload.mapping_status) aliasPayload.mapping_status = "PENDING";
+      aliases.push(aliasPayload);
+    }
   }
 
   let productId = existingProductId ? uid(existingProductId) : null;
-  if (!productId) {
+  let prevProduct = null;
+  if (productId) {
+    prevProduct = await one(
+      c,
+      `SELECT * FROM public.products WHERE id=$1 AND deleted_at IS NULL`,
+      [productId],
+    );
+  }
+  if (!productId && schema.productColumnNames.has("sku_code")) {
     const existing = await one(
       c,
       `SELECT id FROM public.products WHERE brand_id=$1 AND lower(sku_code)=lower($2) AND deleted_at IS NULL`,
-      [b.id, normalize(row.sku_code)],
+      [brandId, normalize(product.sku_code)],
     );
-    if (existing) productId = Number(existing.id);
+    if (existing) {
+      productId = Number(existing.id);
+      prevProduct = await one(
+        c,
+        `SELECT * FROM public.products WHERE id=$1 AND deleted_at IS NULL`,
+        [productId],
+      );
+    }
   }
 
-  return saveProduct(
-    c,
-    {
-      brand_id: b.id,
-      product_line_id: lineId,
-      sku_code: row.sku_code,
-      name: row.name,
-      description: row.description,
-      size_value: row.size_value || null,
-      size_unit: row.size_unit || "ML",
-      units_per_case: row.units_per_case || null,
-      upc_code: row.upc_code,
-      scc_code: row.scc_code,
-      inventory_label: row.inventory_label || "Trackable Inventory",
-      status: row.status || "ACTIVE",
-      relations: rel,
-      aliases,
-    },
-    auth,
-    productId,
-  );
+  const isUpdate = Boolean(productId && prevProduct);
+  const body = {
+    brand_id: brandId,
+    catalog_import_id: importId,
+  };
+
+  for (const col of schema.productColumns) {
+    if (!headerSet.has(col.name) && isUpdate) continue;
+    const rawVal = product[col.name];
+    const normalized = normalizeImportCell(rawVal, col);
+    if (isUpdate) {
+      if (normalized === "" && col.nullable) {
+        body[col.name] = prevProduct[col.name];
+      } else if (normalized !== "") {
+        body[col.name] = castImportValue(normalized, col);
+      } else if (!col.nullable && !col.hasDefault) {
+        body[col.name] = prevProduct[col.name];
+      }
+    } else if (normalized !== "") {
+      body[col.name] = castImportValue(normalized, col);
+    } else if (col.hasDefault) {
+      continue;
+    } else if (!col.nullable) {
+      body[col.name] = castImportValue(normalized, col);
+    }
+  }
+
+  if (schema.productColumnNames.has("product_line_id")) {
+    body.product_line_id = await resolveProductLineIdFromImport(
+      c,
+      schema,
+      brandId,
+      row,
+      product,
+      prevProduct,
+      isUpdate,
+    );
+  }
+
+  if (rel.length) body.relations = rel;
+  if (aliases.length) body.aliases = aliases;
+
+  return saveProduct(c, body, auth, productId);
 }
 
 export async function createProductLine(pool, body, auth) {
