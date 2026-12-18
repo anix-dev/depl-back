@@ -9,7 +9,7 @@ export function loadProductImportAiConfig() {
       model:
         process.env.PRODUCT_IMPORT_PRIMARY_MODEL ||
         process.env.OPENAI_IMPORT_MODEL ||
-        "gpt-4o-mini",
+        "gpt-6-luna",
     },
     supervisor: {
       provider: process.env.PRODUCT_IMPORT_SUPERVISOR_PROVIDER || "google",
