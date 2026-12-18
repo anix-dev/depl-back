@@ -26,6 +26,6 @@ export function loadProductImportAiConfig() {
     maxOutputTokensPerJob: Number(process.env.PRODUCT_IMPORT_AI_MAX_OUTPUT_TOKENS_PER_JOB || 20000),
     maxEstimatedCostUsd: Number(process.env.PRODUCT_IMPORT_AI_MAX_ESTIMATED_COST_USD || 2),
     openaiApiKey: process.env.OPENAI_API_KEY || "",
-    googleApiKey: process.env.GOOGLE_AI_API_KEY || process.env.GEMINI_API_KEY || "",
+    googleApiKey: process.env.GEMINI_API_KEY || "",
   };
 }

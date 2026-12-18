@@ -43,8 +43,8 @@ async function runOpenAiJson({ model, system, userPayload, schemaName }) {
 }
 
 async function runGeminiJson({ model, system, userPayload }) {
-  const key = process.env.GOOGLE_AI_API_KEY || process.env.GEMINI_API_KEY;
-  if (!key) throw new Error("GOOGLE_AI_API_KEY not configured");
+  const key =  process.env.GEMINI_API_KEY;
+  if (!key) throw new Error("GEMINI_API_KEY not configured");
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${key}`;
   const res = await fetch(url, {
     method: "POST",
