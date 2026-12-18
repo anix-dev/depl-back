@@ -32,12 +32,16 @@ import {
   assertBrandScope,
   isPlatformAdmin,
 } from "../lib/productCatalogAuth.js";
+import {
+  compareWithCanonicalRules,
+  loadProductsForBrandSku,
+} from "./import/classificationEngine.js";
 
 const err = (code, message) =>
   Object.assign(new Error(message), { status: code });
 const normalize = (s) => String(s ?? "").trim();
 const MAX_ROWS = 5000;
-const DISPOSITION = {
+export const DISPOSITION = {
   NEW: "NEW",
   UPDATE: "UPDATE",
   UNCHANGED: "UNCHANGED",
@@ -246,21 +250,24 @@ async function classifySingleImportRow(
     disposition !== DISPOSITION.ERROR &&
     brandId
   ) {
-    const existing = await loadExistingProductForBrandSku(
-      pool,
-      brandId,
-      skuCode,
-      schema,
-    );
-    if (existing) {
+    const matches = await loadProductsForBrandSku(pool, brandId, skuCode);
+    if (matches.length > 1) {
+      disposition = DISPOSITION.ERROR;
+      messages.push("Multiple catalog products match this brand + SKU");
+    } else if (matches.length === 1) {
+      const existing = matches[0];
       existingProductId = Number(existing.id);
       const dbSnap = snapshotFromDbRow(existing, schema, fileHeaders);
       const fileSnap = snapshotFromImportRow(row, schema, fileHeaders);
-      if (snapshotsEqual(schema, dbSnap, fileSnap, fileHeaders)) {
+      changes = compareWithCanonicalRules(schema, dbSnap, fileSnap, fileHeaders);
+      if (!changes.length) {
         disposition = DISPOSITION.UNCHANGED;
       } else {
         disposition = DISPOSITION.UPDATE;
-        changes = diffRowSnapshots(schema, dbSnap, fileSnap, fileHeaders);
+        const extra = diffRowSnapshots(schema, dbSnap, fileSnap, fileHeaders);
+        for (const e of extra) {
+          if (!changes.some((c) => c.field === e.field)) changes.push(e);
+        }
       }
     }
   }
@@ -448,6 +455,9 @@ export async function previewProductsImport(pool, file, auth) {
     fileHeaders,
   );
 
+  const { enrichPreviewWithAi } = await import("./import/previewAiMatch.js");
+  const { rows: previewRows, aiSummary } = await enrichPreviewWithAi(pool, classified);
+
   const key = `product-catalog/year=${new Date().getUTCFullYear()}/month=${String(new Date().getUTCMonth() + 1).padStart(2, "0")}/${randomUUID()}-${normalize(file.originalname).replace(/[^\w.-]+/g, "_")}`;
   const contentType = file.originalname.toLowerCase().endsWith(".csv")
     ? "text/csv"
@@ -469,7 +479,8 @@ export async function previewProductsImport(pool, file, auth) {
     version: 2,
     headers: [...fileHeaders],
     schemaVersion: schema.templateHeaders,
-    rows: classified,
+    aiSummary,
+    rows: previewRows,
   };
 
   let importRec;
@@ -508,7 +519,8 @@ export async function previewProductsImport(pool, file, auth) {
     createdAt: importRec.created_at,
     headers: [...fileHeaders],
     summary,
-    rows: classified,
+    aiSummary,
+    rows: previewRows,
   };
 }
 
