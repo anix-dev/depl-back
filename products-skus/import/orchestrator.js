@@ -244,7 +244,8 @@ export async function processCatalogImport(pool, file, auth, options = {}) {
   }
 
   let aiCoverage = { primary: 0, supervisor: 0, disagreements: 0 };
-  const cfgEnabled = String(process.env.PRODUCT_IMPORT_AI_ENABLED || "false") === "true";
+  const { loadProductImportAiConfig } = await import("../ai/importAiConfig.js");
+  const cfgEnabled = loadProductImportAiConfig().enabled;
   if (cfgEnabled && !needsMappingReview) {
     const batch = classified
       .filter((r) => r.disposition === DISPOSITION.NEW || r.disposition === DISPOSITION.UPDATE)

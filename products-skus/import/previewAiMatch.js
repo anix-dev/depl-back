@@ -7,9 +7,7 @@ import { runAiTask } from "../ai/importAiRunner.js";
 import { loadProductImportAiConfig } from "../ai/importAiConfig.js";
 
 function aiEnabled() {
-  const cfg = loadProductImportAiConfig();
-  if (cfg.enabled) return true;
-  return String(process.env.CATALOG_IMPORT_AI_ENABLED || "false").toLowerCase() === "true";
+  return loadProductImportAiConfig().enabled;
 }
 
 export async function loadNameMatchCandidates(pool, brandId, name, { limit = 5 } = {}) {

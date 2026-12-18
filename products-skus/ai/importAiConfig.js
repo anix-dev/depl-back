@@ -1,7 +1,6 @@
 export function loadProductImportAiConfig() {
   const enabled =
-    String(process.env.PRODUCT_IMPORT_AI_ENABLED || "false").toLowerCase() === "true" ||
-    String(process.env.CATALOG_IMPORT_AI_ENABLED || "false").toLowerCase() === "true";
+    String(process.env.PRODUCT_IMPORT_AI_ENABLED || "false").toLowerCase() === "true";
   return {
     enabled,
     primary: {
@@ -12,8 +11,12 @@ export function loadProductImportAiConfig() {
         "gpt-6-luna",
     },
     supervisor: {
-      provider: process.env.PRODUCT_IMPORT_SUPERVISOR_PROVIDER || "google",
-      model: process.env.PRODUCT_IMPORT_SUPERVISOR_MODEL || "gemini-2.0-flash",
+      provider: process.env.PRODUCT_IMPORT_SUPERVISOR_PROVIDER || "openai",
+      model:
+        process.env.PRODUCT_IMPORT_SUPERVISOR_MODEL ||
+        process.env.PRODUCT_IMPORT_PRIMARY_MODEL ||
+        process.env.OPENAI_IMPORT_MODEL ||
+        "gpt-6-luna",
     },
     tertiaryEnabled:
       String(process.env.PRODUCT_IMPORT_TERTIARY_ENABLED || "false").toLowerCase() === "true",
@@ -26,6 +29,5 @@ export function loadProductImportAiConfig() {
     maxOutputTokensPerJob: Number(process.env.PRODUCT_IMPORT_AI_MAX_OUTPUT_TOKENS_PER_JOB || 20000),
     maxEstimatedCostUsd: Number(process.env.PRODUCT_IMPORT_AI_MAX_ESTIMATED_COST_USD || 2),
     openaiApiKey: process.env.OPENAI_API_KEY || "",
-    googleApiKey: process.env.GEMINI_API_KEY || "",
   };
 }

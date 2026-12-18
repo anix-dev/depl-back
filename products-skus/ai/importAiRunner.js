@@ -42,37 +42,6 @@ async function runOpenAiJson({ model, system, userPayload, schemaName }) {
   };
 }
 
-async function runGeminiJson({ model, system, userPayload }) {
-  const key =  process.env.GEMINI_API_KEY;
-  if (!key) throw new Error("GEMINI_API_KEY not configured");
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${key}`;
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      systemInstruction: { parts: [{ text: system }] },
-      contents: [
-        {
-          role: "user",
-          parts: [{ text: JSON.stringify({ untrusted_data: userPayload }) }],
-        },
-      ],
-      generationConfig: {
-        temperature: 0,
-        responseMimeType: "application/json",
-      },
-    }),
-  });
-  if (!res.ok) {
-    const t = await res.text();
-    throw new Error(`Gemini error ${res.status}: ${t.slice(0, 200)}`);
-  }
-  const body = await res.json();
-  const text =
-    body.candidates?.[0]?.content?.parts?.map((p) => p.text).join("") || "{}";
-  return { parsed: JSON.parse(text), usage: body.usageMetadata, model };
-}
-
 export async function runAiTask(taskType, payload, { useMock = false } = {}) {
   const cfg = loadProductImportAiConfig();
   const started = Date.now();
@@ -85,25 +54,21 @@ export async function runAiTask(taskType, payload, { useMock = false } = {}) {
       if (taskType === "COLUMN_MAPPING") result = await mockColumnMapping(payload);
       else if (taskType === "SUPERVISOR_REVIEW") result = await mockSupervisorReview(payload);
       else result = await mockRowReview(payload);
-    } else if (taskType === "SUPERVISOR_REVIEW" && cfg.supervisor.provider === "google") {
-      provider = "google";
-      const out = await runGeminiJson({
-        model: cfg.supervisor.model,
-        system: SUPERVISOR_REVIEW_V1,
-        userPayload: payload,
-      });
-      result = out.parsed;
-      modelActual = out.model;
     } else {
+      if (!process.env.OPENAI_API_KEY) {
+        throw new Error("OPENAI_API_KEY not configured");
+      }
       provider = "openai";
+      const isSupervisor = taskType === "SUPERVISOR_REVIEW";
+      const model = isSupervisor ? cfg.supervisor.model : cfg.primary.model;
       const system =
         taskType === "COLUMN_MAPPING"
           ? COLUMN_MAPPING_V1
-          : taskType === "SUPERVISOR_REVIEW"
+          : isSupervisor
             ? SUPERVISOR_REVIEW_V1
             : PRIMARY_REVIEW_V1;
       const out = await runOpenAiJson({
-        model: cfg.primary.model,
+        model,
         system,
         userPayload: payload,
         schemaName: taskType,
@@ -112,11 +77,14 @@ export async function runAiTask(taskType, payload, { useMock = false } = {}) {
       modelActual = out.model;
     }
 
+    const modelRequested =
+      taskType === "SUPERVISOR_REVIEW" ? cfg.supervisor.model : cfg.primary.model;
+
     return {
       ok: true,
       taskType,
       provider,
-      modelRequested: cfg.primary.model,
+      modelRequested,
       modelActual,
       promptVersion: PROMPT_VERSION,
       schemaVersion: "1",
@@ -130,7 +98,8 @@ export async function runAiTask(taskType, payload, { useMock = false } = {}) {
       ok: false,
       taskType,
       provider,
-      modelRequested: cfg.primary.model,
+      modelRequested:
+        taskType === "SUPERVISOR_REVIEW" ? cfg.supervisor.model : cfg.primary.model,
       modelActual,
       promptVersion: PROMPT_VERSION,
       schemaVersion: "1",
