@@ -1,3 +1,7 @@
+/**
+ * Products & SKUs catalog — brands → products (SKU).
+ * No product_lines. Each catalog row is a sellable product (sku_code, size, pack).
+ */
 import {
   loadSupplierNameMap,
   resolveSupplierId,
@@ -12,29 +16,23 @@ import {
   trimText,
 } from "./validators.js";
 
-/** UI Active/Inactive — product_lines uses `status` (Helmsman Brands board) */
-function lineStatusFromRow(row) {
+function productStatusFromRow(row) {
   const token = String(row?.status ?? "")
     .trim()
     .toLowerCase();
-  if (token === "inactive" || token === "archived" || token === "disabled") {
+  if (
+    token === "inactive" ||
+    token === "archived" ||
+    token === "disabled" ||
+    row?.deleted_at
+  ) {
     return "inactive";
   }
   return "active";
 }
 
-function lineStatusToDb(uiStatus) {
-  return statusFromUi(uiStatus) === "inactive" ? "Inactive" : "Active";
-}
-
-function skuStatusFromRow(row) {
-  if (row?.deleted_at) return "inactive";
-  if (row?.archived_at) return "inactive";
-  return "active";
-}
-
-function archivedAtForStatus(uiStatus) {
-  return statusFromUi(uiStatus) === "inactive" ? new Date() : null;
+function productStatusToDb(uiStatus) {
+  return statusFromUi(uiStatus) === "inactive" ? "INACTIVE" : "ACTIVE";
 }
 
 function mapAliasRow(row) {
@@ -49,102 +47,65 @@ function mapAliasRow(row) {
   };
 }
 
-function mapSkuRow(row, aliasesByProductId, inventoryByProductId) {
+function sizeMlFromRow(row) {
+  const raw = row.size_value ?? row.size ?? "";
+  const n = Number(String(raw).replace(/[^\d.]/g, ""));
+  return Number.isFinite(n) ? n : 0;
+}
+
+/** UI keeps product + nested skus[]; flatten = one products row → one sku. */
+function mapProductRow(row, aliasesByProductId, inventoryByProductId) {
   const id = Number(row.id);
-  return {
+  const skuCode = String(row.sku_code || row.scribebase_id || "").trim();
+  const status = statusToUi(productStatusFromRow(row));
+  const sku = {
     id,
-    code: row.scribebase_id,
-    size: Number(String(row.size || "").replace(/\D/g, "")) || 0,
+    code: skuCode,
+    size: sizeMlFromRow(row),
     pack: Number(row.units_per_case) || 0,
     barcode: row.upc_code || "",
-    status: statusToUi(skuStatusFromRow(row)),
+    status,
     helmsmanProductId: id,
     aliases: aliasesByProductId.get(id) || [],
     inventory: inventoryByProductId?.get(id) || null,
   };
-}
-
-function mapProductRow(row, skusByLine) {
   return {
-    id: Number(row.id),
-    brandId: Number(row.supplier_id),
-    brand: row.brand_name,
-    name: row.name,
+    id,
+    brandId: Number(row.brand_id),
+    brand: row.brand_name || "",
+    name: row.name || skuCode,
     category: row.description || "",
-    code: row.alpha_id,
-    status: statusToUi(lineStatusFromRow(row)),
-    helmsmanProductLineId: Number(row.id),
-    skus: skusByLine.get(Number(row.id)) || [],
+    code: skuCode,
+    status,
+    helmsmanProductLineId: id,
+    skus: [sku],
   };
 }
 
-
-async function buildDistributorProductLineFilter(pool, distributorId, params) {
-  const id = parsePositiveInt(distributorId);
-  if (!id) return null;
-
-  params.push(id);
-  const p = `$${params.length}::bigint`;
-
-  const hasMappings = await tableExists(pool, "distributor_product_mappings");
-  const hasStocks = await tableExists(pool, "stocks");
-  const hasStorage = await tableExists(pool, "storage_locations");
-  const hasOrders = await tableExists(pool, "orders");
-  const hasOrderLines = await tableExists(pool, "order_lines");
-
-  const parts = [];
-
-  if (hasMappings) {
-    parts.push(`
-      EXISTS (
-        SELECT 1
-        FROM distributor_product_mappings m
-        WHERE m.product_id = p.id
-          AND m.distributor_id = ${p}
-          AND m.deleted_at IS NULL
-      )
-    `);
-  }
-
-  if (hasStocks && hasStorage) {
-    parts.push(`
-      EXISTS (
-        SELECT 1
-        FROM stocks st
-        INNER JOIN storage_locations sl ON sl.id = st.storage_location_id
-        WHERE st.product_id = p.id
-          AND st.deleted_at IS NULL
-          AND sl.owner_type = 'Distributor'
-          AND sl.owner_id = ${p}
-      )
-    `);
-  }
-
-  if (hasOrders && hasOrderLines) {
-    parts.push(`
-      EXISTS (
-        SELECT 1
-        FROM order_lines ol
-        INNER JOIN orders o ON o.id = ol.order_id
-        WHERE ol.product_id = p.id
-          AND ol.deleted_at IS NULL
-          AND o.deleted_at IS NULL
-          AND o.distributor_id = ${p}
-      )
-    `);
-  }
-
-  if (!parts.length) {
-    parts.push("FALSE");
-  }
-
-  return `pl.id IN (
-    SELECT DISTINCT p.product_line_id
-    FROM products p
-    WHERE p.deleted_at IS NULL
-      AND p.product_line_id IS NOT NULL
-      AND (${parts.join(" OR ")})
-  )`;
+async function detectAliasColumns(pool) {
+  const { rows } = await pool.query(
+    `
+    SELECT column_name
+    FROM information_schema.columns
+    WHERE table_schema = 'public'
+      AND table_name = 'distributor_product_mappings'
+    `,
+  );
+  const cols = new Set(rows.map((r) => r.column_name));
+  return {
+    skuCode: cols.has("distributor_sku")
+      ? "distributor_sku"
+      : cols.has("source_sku_code")
+        ? "source_sku_code"
+        : null,
+    label: cols.has("distributor_product_name")
+      ? "distributor_product_name"
+      : cols.has("source_label")
+        ? "source_label"
+        : null,
+    softDelete: cols.has("deleted_at"),
+    isActive: cols.has("is_active"),
+  };
 }
 
 export async function fetchCatalog(pool, filters = {}) {
@@ -155,41 +116,37 @@ export async function fetchCatalog(pool, filters = {}) {
   const search = trimText(filters.search).toLowerCase();
 
   const params = [];
-  const where = ["TRUE"];
-
-  /* Distributor scope applies to inventory metrics and aliases only — catalog lists all master rows. */
+  const where = ["p.deleted_at IS NULL"];
 
   if (statusFilter === "active") {
     where.push(
-      "(pl.status IS NULL OR BTRIM(pl.status) = '' OR LOWER(BTRIM(pl.status)) = 'active')",
+      "(p.status IS NULL OR BTRIM(p.status) = '' OR UPPER(BTRIM(p.status)) IN ('ACTIVE', 'ENABLED'))",
     );
   } else if (statusFilter === "inactive") {
     where.push(
-      "LOWER(BTRIM(pl.status)) IN ('inactive', 'archived', 'disabled')",
+      "UPPER(BTRIM(p.status)) IN ('INACTIVE', 'ARCHIVED', 'DISABLED')",
     );
   }
 
-  const hasSuppliers = await tableExists(pool, "suppliers");
-  const supplierJoin = hasSuppliers
-    ? `LEFT JOIN suppliers s ON s.id = pl.supplier_id AND s.deleted_at IS NULL`
-    : "";
-  const supplierNameSql = hasSuppliers
-    ? `, COALESCE(NULLIF(BTRIM(s.name), ''), '') AS supplier_name`
-    : `, ''::text AS supplier_name`;
-
   const productSql = `
     SELECT
-      pl.id,
-      pl.supplier_id,
-      pl.name,
-      pl.alpha_id,
-      pl.description,
-      pl.status
-      ${supplierNameSql}
-    FROM product_lines pl
-    ${supplierJoin}
+      p.id,
+      p.brand_id,
+      p.name,
+      p.sku_code,
+      p.description,
+      p.size_value,
+      p.size_unit,
+      p.units_per_case,
+      p.upc_code,
+      p.status,
+      p.deleted_at,
+      COALESCE(NULLIF(BTRIM(b.brand_name), ''), '') AS brand_name
+    FROM products p
+    LEFT JOIN brands b
+      ON b.id = p.brand_id AND b.deleted_at IS NULL
     WHERE ${where.join(" AND ")}
-    ORDER BY pl.name ASC NULLS LAST, pl.id ASC
+    ORDER BY b.brand_name ASC NULLS LAST, p.name ASC NULLS LAST, p.id ASC
   `;
 
   let productRows;
@@ -198,11 +155,11 @@ export async function fetchCatalog(pool, filters = {}) {
     productRows = result.rows;
   } catch (err) {
     if (
-      String(err?.message || "").includes("product_lines") ||
+      String(err?.message || "").includes("products") ||
       String(err?.message || "").includes("does not exist")
     ) {
       const error = new Error(
-        "Product catalog tables are not installed. Run products-skus/sql/001_depletion_product_catalog.sql",
+        "Product catalog tables are not installed. Ensure brands + products exist.",
       );
       error.statusCode = 503;
       throw error;
@@ -210,65 +167,55 @@ export async function fetchCatalog(pool, filters = {}) {
     throw err;
   }
 
-  const lineIds = productRows.map((r) => Number(r.id));
-  if (!lineIds.length) {
+  if (!productRows.length) {
     return { products: [], stats: emptyStats() };
   }
 
-  const skuResult = await pool.query(
-    `
-    SELECT
-      p.id,
-      p.product_line_id,
-      p.scribebase_id,
-      p.size,
-      p.size_units,
-      p.units_per_case,
-      p.upc_code,
-      p.archived_at,
-      p.deleted_at
-    FROM products p
-    WHERE p.deleted_at IS NULL
-      AND p.packaging_material_id IS NULL
-      AND p.product_line_id = ANY($1::bigint[])
-    ORDER BY p.scribebase_id ASC NULLS LAST
-    `,
-    [lineIds],
-  );
-
-  const productIds = skuResult.rows.map((r) => Number(r.id));
+  const productIds = productRows.map((r) => Number(r.id));
   let aliasRows = [];
-  if (productIds.length) {
-    const aliasParams = [productIds];
-    let aliasDistributorClause = "";
-    if (distributorId) {
-      aliasParams.push(distributorId);
-      aliasDistributorClause = `AND m.distributor_id = $${aliasParams.length}::bigint`;
+  const hasMappings = await tableExists(pool, "distributor_product_mappings");
+  if (hasMappings && productIds.length) {
+    const aliasCols = await detectAliasColumns(pool);
+    if (aliasCols.skuCode) {
+      const aliasParams = [productIds];
+      let aliasDistributorClause = "";
+      if (distributorId) {
+        aliasParams.push(distributorId);
+        aliasDistributorClause = `AND m.distributor_id = $${aliasParams.length}::bigint`;
+      }
+      const soft = aliasCols.softDelete ? "AND m.deleted_at IS NULL" : "";
+      const active = aliasCols.isActive
+        ? "AND COALESCE(m.is_active, true) = true"
+        : "";
+      const labelExpr = aliasCols.label
+        ? `m.${aliasCols.label}`
+        : "NULL::text";
+      const aliasResult = await pool.query(
+        `
+        SELECT
+          m.id,
+          m.product_id,
+          m.distributor_id,
+          m.state_id,
+          m.${aliasCols.skuCode} AS source_sku_code,
+          ${labelExpr} AS source_label,
+          d.distributor_name,
+          st.state_code
+        FROM distributor_product_mappings m
+        INNER JOIN distributors d
+          ON d.id = m.distributor_id AND d.deleted_at IS NULL
+        LEFT JOIN states st
+          ON st.id = m.state_id AND st.deleted_at IS NULL
+        WHERE m.product_id = ANY($1::bigint[])
+          ${soft}
+          ${active}
+          ${aliasDistributorClause}
+        ORDER BY d.distributor_name ASC, st.state_code ASC
+        `,
+        aliasParams,
+      );
+      aliasRows = aliasResult.rows;
     }
-    const aliasResult = await pool.query(
-      `
-      SELECT
-        m.id,
-        m.product_id,
-        m.distributor_id,
-        m.state_id,
-        m.source_sku_code,
-        m.source_label,
-        d.distributor_name,
-        st.state_code
-      FROM distributor_product_mappings m
-      INNER JOIN distributors d
-        ON d.id = m.distributor_id AND d.deleted_at IS NULL
-      INNER JOIN states st
-        ON st.id = m.state_id AND st.deleted_at IS NULL
-      WHERE m.deleted_at IS NULL
-        AND m.product_id = ANY($1::bigint[])
-        ${aliasDistributorClause}
-      ORDER BY d.distributor_name ASC, st.state_code ASC
-      `,
-      aliasParams,
-    );
-    aliasRows = aliasResult.rows;
   }
 
   const aliasesByProductId = new Map();
@@ -284,30 +231,22 @@ export async function fetchCatalog(pool, filters = {}) {
     productIds,
   );
 
-  const skusByLine = new Map();
-  for (const row of skuResult.rows) {
-    const lineId = Number(row.product_line_id);
-    if (!skusByLine.has(lineId)) skusByLine.set(lineId, []);
-    skusByLine
-      .get(lineId)
-      .push(mapSkuRow(row, aliasesByProductId, inventoryByProductId));
-  }
-
-  const missingSupplierNames = productRows
-    .filter((r) => !String(r.supplier_name || "").trim())
-    .map((r) => Number(r.supplier_id));
-  const brandNameById = await loadSupplierNameMap(pool, missingSupplierNames);
+  const missingBrandIds = productRows
+    .filter((r) => !String(r.brand_name || "").trim())
+    .map((r) => Number(r.brand_id));
+  const brandNameById = await loadSupplierNameMap(pool, missingBrandIds);
 
   let products = productRows.map((row) =>
     mapProductRow(
       {
         ...row,
         brand_name:
-          String(row.supplier_name || "").trim() ||
-          brandNameById.get(Number(row.supplier_id)) ||
+          String(row.brand_name || "").trim() ||
+          brandNameById.get(Number(row.brand_id)) ||
           "",
       },
-      skusByLine,
+      aliasesByProductId,
+      inventoryByProductId,
     ),
   );
 
@@ -359,106 +298,11 @@ function computeStats(products) {
   };
 }
 
-export async function createProduct(pool, body) {
-  const brandId = parsePositiveInt(body.brandId ?? body.brand_id);
-  const name = trimText(body.name);
-  const productCode = trimText(body.code ?? body.product_code);
-  const category = trimText(body.category) || null;
-  const lineStatus = lineStatusToDb(body.status ?? "Active");
-
-  if (!brandId || !name || !productCode) {
-    const err = new Error("brandId, name, and product code are required");
-    err.statusCode = 400;
-    throw err;
-  }
-
-  const supplierId = await resolveSupplierId(pool, brandId);
-
-  const dup = await pool.query(
-    `
-    SELECT id FROM product_lines
-    WHERE supplier_id = $1::bigint
-      AND LOWER(BTRIM(alpha_id)) = LOWER(BTRIM($2))
-    LIMIT 1
-    `,
-    [supplierId, productCode],
-  );
-  if (dup.rows.length) {
-    const err = new Error("Product code already exists for this brand");
-    err.statusCode = 409;
-    throw err;
-  }
-
-  const insert = await pool.query(
-    `
-    INSERT INTO product_lines (
-      supplier_id, name, alpha_id, description, status, created_at, updated_at
-    )
-    VALUES ($1, $2, $3, $4, $5, NOW(), NOW())
-    RETURNING id
-    `,
-    [supplierId, name, productCode, category, lineStatus],
-  );
-
-  return fetchProductById(pool, Number(insert.rows[0].id));
-}
-
-export async function updateProduct(pool, productId, body) {
-  const existing = await getProductRow(pool, productId);
-  const brandId =
-    parsePositiveInt(body.brandId ?? body.brand_id) ||
-    Number(existing.supplier_id);
-  const supplierId = await resolveSupplierId(pool, brandId);
-  const name = trimText(body.name) || existing.name;
-  const productCode =
-    trimText(body.code ?? body.product_code) || existing.alpha_id;
-  const category =
-    body.category !== undefined
-      ? trimText(body.category) || null
-      : existing.description;
-  const lineStatus =
-    body.status !== undefined
-      ? lineStatusToDb(body.status)
-      : existing.status;
-
-  const dup = await pool.query(
-    `
-    SELECT id FROM product_lines
-    WHERE supplier_id = $1::bigint
-      AND LOWER(BTRIM(alpha_id)) = LOWER(BTRIM($2))
-      AND id <> $3::bigint
-    LIMIT 1
-    `,
-    [supplierId, productCode, productId],
-  );
-  if (dup.rows.length) {
-    const err = new Error("Product code already exists for this brand");
-    err.statusCode = 409;
-    throw err;
-  }
-
-  await pool.query(
-    `
-    UPDATE product_lines
-    SET supplier_id = $2,
-        name = $3,
-        alpha_id = $4,
-        description = $5,
-        status = $6,
-        updated_at = NOW()
-    WHERE id = $1::bigint
-    `,
-    [productId, supplierId, name, productCode, category, lineStatus],
-  );
-
-  return fetchProductById(pool, productId);
-}
-
 async function getProductRow(pool, productId) {
   const { rows } = await pool.query(
     `
-    SELECT * FROM product_lines
-    WHERE id = $1::bigint
+    SELECT * FROM products
+    WHERE id = $1::bigint AND deleted_at IS NULL
     LIMIT 1
     `,
     [productId],
@@ -482,14 +326,151 @@ async function fetchProductById(pool, productId) {
   return product;
 }
 
-export async function createSku(pool, productLineId, body) {
-  await getProductRow(pool, productLineId);
+export async function createProduct(pool, body) {
+  const brandId = parsePositiveInt(body.brandId ?? body.brand_id);
+  const name = trimText(body.name);
+  const productCode = trimText(
+    body.code ?? body.product_code ?? body.sku_code ?? body.skuCode,
+  );
+  const category = trimText(body.category) || null;
+  const status = productStatusToDb(body.status ?? "Active");
+
+  if (!brandId || !name || !productCode) {
+    const err = new Error("brandId, name, and product/SKU code are required");
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const resolvedBrandId = await resolveSupplierId(pool, brandId);
+
+  const dup = await pool.query(
+    `
+    SELECT id FROM products
+    WHERE deleted_at IS NULL
+      AND LOWER(BTRIM(sku_code)) = LOWER(BTRIM($1))
+    LIMIT 1
+    `,
+    [productCode],
+  );
+  if (dup.rows.length) {
+    const err = new Error("SKU code already exists");
+    err.statusCode = 409;
+    throw err;
+  }
+
+  const sizeRaw = body.size ?? body.bottle_size_ml ?? body.size_value;
+  const sizeMl =
+    sizeRaw != null && String(sizeRaw).trim() !== ""
+      ? Number(String(sizeRaw).replace(/[^\d.]/g, ""))
+      : null;
+  const packRaw = body.pack ?? body.bottles_per_case ?? body.units_per_case;
+  const pack =
+    packRaw != null && String(packRaw).trim() !== ""
+      ? Number(packRaw)
+      : null;
+  const barcode = trimText(body.barcode) || null;
+
+  const insert = await pool.query(
+    `
+    INSERT INTO products (
+      brand_id,
+      name,
+      sku_code,
+      description,
+      size_value,
+      size_unit,
+      units_per_case,
+      upc_code,
+      status,
+      created_at,
+      updated_at
+    )
+    VALUES (
+      $1::bigint, $2, $3, $4,
+      $5, CASE WHEN $5::numeric IS NULL THEN NULL ELSE 'ML' END,
+      $6, $7, $8, NOW(), NOW()
+    )
+    RETURNING id
+    `,
+    [
+      resolvedBrandId,
+      name,
+      productCode,
+      category,
+      Number.isFinite(sizeMl) && sizeMl > 0 ? sizeMl : null,
+      Number.isInteger(pack) && pack > 0 ? pack : null,
+      barcode,
+      status,
+    ],
+  );
+
+  return fetchProductById(pool, Number(insert.rows[0].id));
+}
+
+export async function updateProduct(pool, productId, body) {
+  const existing = await getProductRow(pool, productId);
+  const brandId =
+    parsePositiveInt(body.brandId ?? body.brand_id) ||
+    Number(existing.brand_id);
+  const resolvedBrandId = await resolveSupplierId(pool, brandId);
+  const name = trimText(body.name) || existing.name;
+  const productCode =
+    trimText(body.code ?? body.product_code ?? body.sku_code) ||
+    existing.sku_code;
+  const category =
+    body.category !== undefined
+      ? trimText(body.category) || null
+      : existing.description;
+  const status =
+    body.status !== undefined
+      ? productStatusToDb(body.status)
+      : existing.status || "ACTIVE";
+
+  const dup = await pool.query(
+    `
+    SELECT id FROM products
+    WHERE deleted_at IS NULL
+      AND LOWER(BTRIM(sku_code)) = LOWER(BTRIM($1))
+      AND id <> $2::bigint
+    LIMIT 1
+    `,
+    [productCode, productId],
+  );
+  if (dup.rows.length) {
+    const err = new Error("SKU code already exists");
+    err.statusCode = 409;
+    throw err;
+  }
+
+  await pool.query(
+    `
+    UPDATE products
+    SET brand_id = $2::bigint,
+        name = $3,
+        sku_code = $4,
+        description = $5,
+        status = $6,
+        updated_at = NOW()
+    WHERE id = $1::bigint AND deleted_at IS NULL
+    `,
+    [productId, resolvedBrandId, name, productCode, category, status],
+  );
+
+  return fetchProductById(pool, productId);
+}
+
+/**
+ * Flattened model: productId === products.id.
+ * Creating a "SKU" under a product updates that same row (or creates sibling SKU under brand).
+ */
+export async function createSku(pool, productId, body) {
+  const parent = await getProductRow(pool, productId);
 
   const skuCode = trimText(body.code ?? body.sku_code);
   const bottleSize = Number(body.size ?? body.bottle_size_ml);
   const bottlesPerCase = Number(body.pack ?? body.bottles_per_case);
   const barcode = trimText(body.barcode) || null;
-  const archivedAt = archivedAtForStatus(body.status ?? "Active");
+  const status = productStatusToDb(body.status ?? "Active");
 
   if (!skuCode || !Number.isFinite(bottleSize) || bottleSize <= 0) {
     const err = new Error("Valid SKU code and bottle size are required");
@@ -502,11 +483,34 @@ export async function createSku(pool, productLineId, body) {
     throw err;
   }
 
+  const sameCode =
+    String(parent.sku_code || "").trim().toLowerCase() ===
+    skuCode.toLowerCase();
+
+  if (sameCode || !parent.size_value) {
+    await pool.query(
+      `
+      UPDATE products
+      SET sku_code = $2,
+          size_value = $3,
+          size_unit = 'ML',
+          units_per_case = $4,
+          upc_code = COALESCE($5, upc_code),
+          status = $6,
+          updated_at = NOW()
+      WHERE id = $1::bigint AND deleted_at IS NULL
+      `,
+      [productId, skuCode, bottleSize, bottlesPerCase, barcode, status],
+    );
+    const product = await fetchProductById(pool, productId);
+    return { product, sku: product.skus[0] };
+  }
+
   const dup = await pool.query(
     `
     SELECT id FROM products
     WHERE deleted_at IS NULL
-      AND LOWER(BTRIM(scribebase_id)) = LOWER(BTRIM($1))
+      AND LOWER(BTRIM(sku_code)) = LOWER(BTRIM($1))
     LIMIT 1
     `,
     [skuCode],
@@ -520,61 +524,44 @@ export async function createSku(pool, productLineId, body) {
   const insert = await pool.query(
     `
     INSERT INTO products (
-      product_line_id,
+      brand_id,
       name,
-      scribebase_id,
-      size,
-      size_units,
+      sku_code,
+      description,
+      size_value,
+      size_unit,
       units_per_case,
       upc_code,
-      archived_at,
+      status,
       created_at,
       updated_at
     )
-    VALUES ($1, $2, $3, $4, 'ml', $5, $6, $7, NOW(), NOW())
+    VALUES ($1::bigint, $2, $3, $4, $5, 'ML', $6, $7, $8, NOW(), NOW())
     RETURNING id
     `,
     [
-      productLineId,
+      parent.brand_id,
+      trimText(body.name) || parent.name || skuCode,
       skuCode,
-      skuCode,
-      String(bottleSize),
+      parent.description,
+      bottleSize,
       bottlesPerCase,
       barcode,
-      archivedAt,
+      status,
     ],
   );
 
-  const catalog = await fetchCatalog(pool, {});
-  for (const p of catalog.products) {
-    const sku = p.skus.find((s) => s.id === Number(insert.rows[0].id));
-    if (sku) return { product: p, sku };
-  }
-  return { productId: productLineId, skuId: Number(insert.rows[0].id) };
+  const product = await fetchProductById(pool, Number(insert.rows[0].id));
+  return { product, sku: product.skus[0] };
 }
 
 export async function updateSku(pool, skuId, body) {
-  const { rows } = await pool.query(
-    `
-    SELECT * FROM products
-    WHERE id = $1::bigint AND deleted_at IS NULL
-    LIMIT 1
-    `,
-    [skuId],
-  );
-  if (!rows.length) {
-    const err = new Error("SKU not found");
-    err.statusCode = 404;
-    throw err;
-  }
-  const existing = rows[0];
+  const existing = await getProductRow(pool, skuId);
 
   const skuCode =
-    trimText(body.code ?? body.sku_code) || existing.scribebase_id;
+    trimText(body.code ?? body.sku_code) || existing.sku_code;
   const bottleSize = Number(
-    body.size ??
-      body.bottle_size_ml ??
-      String(existing.size || "").replace(/\D/g, ""),
+    body.size ?? body.bottle_size_ml ?? existing.size_value,
   );
   const bottlesPerCase = Number(
     body.pack ?? body.bottles_per_case ?? existing.units_per_case,
@@ -583,10 +570,10 @@ export async function updateSku(pool, skuId, body) {
     body.barcode !== undefined
       ? trimText(body.barcode) || null
       : existing.upc_code;
-  const archivedAt =
+  const status =
     body.status !== undefined
-      ? archivedAtForStatus(body.status)
-      : existing.archived_at;
+      ? productStatusToDb(body.status)
+      : existing.status || "ACTIVE";
 
   if (!skuCode || !Number.isFinite(bottleSize) || bottleSize <= 0) {
     const err = new Error("Valid SKU code and bottle size are required");
@@ -603,7 +590,7 @@ export async function updateSku(pool, skuId, body) {
     `
     SELECT id FROM products
     WHERE deleted_at IS NULL
-      AND LOWER(BTRIM(scribebase_id)) = LOWER(BTRIM($1))
+      AND LOWER(BTRIM(sku_code)) = LOWER(BTRIM($1))
       AND id <> $2::bigint
     LIMIT 1
     `,
@@ -618,17 +605,16 @@ export async function updateSku(pool, skuId, body) {
   await pool.query(
     `
     UPDATE products
-    SET scribebase_id = $2,
-        name = $2,
-        size = $3,
-        size_units = 'ml',
+    SET sku_code = $2,
+        size_value = $3,
+        size_unit = 'ML',
         units_per_case = $4,
         upc_code = $5,
-        archived_at = $6,
+        status = $6,
         updated_at = NOW()
     WHERE id = $1::bigint AND deleted_at IS NULL
     `,
-    [skuId, skuCode, String(bottleSize), bottlesPerCase, barcode, archivedAt],
+    [skuId, skuCode, bottleSize, bottlesPerCase, barcode, status],
   );
 
   return { skuId };
@@ -738,19 +724,7 @@ export async function resolveDistributorState(pool, body) {
 }
 
 export async function createAlias(pool, productId, body) {
-  const sku = await pool.query(
-    `
-    SELECT id FROM products
-    WHERE id = $1::bigint AND deleted_at IS NULL
-    LIMIT 1
-    `,
-    [productId],
-  );
-  if (!sku.rows.length) {
-    const err = new Error("SKU not found");
-    err.statusCode = 404;
-    throw err;
-  }
+  await getProductRow(pool, productId);
 
   const sourceCode = trimText(body.code ?? body.source_sku_code);
   const sourceLabel = trimText(body.label ?? body.source_label) || null;
@@ -767,13 +741,21 @@ export async function createAlias(pool, productId, body) {
     resolved.stateId,
   );
 
+  const aliasCols = await detectAliasColumns(pool);
+  if (!aliasCols.skuCode) {
+    const err = new Error("distributor_product_mappings SKU column missing");
+    err.statusCode = 500;
+    throw err;
+  }
+
+  const soft = aliasCols.softDelete ? "AND deleted_at IS NULL" : "";
   const conflict = await pool.query(
     `
     SELECT id FROM distributor_product_mappings
-    WHERE deleted_at IS NULL
-      AND distributor_id = $1::bigint
-      AND state_id = $2::bigint
-      AND LOWER(BTRIM(source_sku_code)) = LOWER(BTRIM($3))
+    WHERE distributor_id = $1::bigint
+      AND (state_id IS NULL OR state_id = $2::bigint)
+      AND LOWER(BTRIM(${aliasCols.skuCode})) = LOWER(BTRIM($3))
+      ${soft}
     LIMIT 1
     `,
     [resolved.distributorId, resolved.stateId, sourceCode],
@@ -784,34 +766,40 @@ export async function createAlias(pool, productId, body) {
     throw err;
   }
 
-  const perSku = await pool.query(
-    `
-    SELECT id FROM distributor_product_mappings
-    WHERE deleted_at IS NULL
-      AND product_id = $1::bigint
-      AND distributor_id = $2::bigint
-      AND state_id = $3::bigint
-    LIMIT 1
-    `,
-    [productId, resolved.distributorId, resolved.stateId],
-  );
-  if (perSku.rows.length) {
-    const err = new Error(
-      "This SKU already has a mapping for that distributor and state",
-    );
-    err.statusCode = 409;
-    throw err;
+  const insertCols = [
+    "product_id",
+    "distributor_id",
+    "state_id",
+    aliasCols.skuCode,
+  ];
+  const insertVals = ["$1", "$2", "$3", "$4"];
+  const insertParams = [
+    productId,
+    resolved.distributorId,
+    resolved.stateId,
+    sourceCode,
+  ];
+  if (aliasCols.label) {
+    insertCols.push(aliasCols.label);
+    insertVals.push(`$${insertParams.length + 1}`);
+    insertParams.push(sourceLabel);
   }
+  if (aliasCols.isActive) {
+    insertCols.push("is_active");
+    insertVals.push("true");
+  }
+  insertCols.push("created_at", "updated_at");
+  insertVals.push("NOW()", "NOW()");
 
   const insert = await pool.query(
     `
     INSERT INTO distributor_product_mappings (
-      product_id, distributor_id, state_id, source_sku_code, source_label, updated_at
+      ${insertCols.join(", ")}
     )
-    VALUES ($1, $2, $3, $4, $5, NOW())
+    VALUES (${insertVals.join(", ")})
     RETURNING id
     `,
-    [productId, resolved.distributorId, resolved.stateId, sourceCode, sourceLabel],
+    insertParams,
   );
 
   return {
@@ -826,19 +814,36 @@ export async function createAlias(pool, productId, body) {
 }
 
 export async function deleteAlias(pool, aliasId) {
-  const result = await pool.query(
-    `
-    UPDATE distributor_product_mappings
-    SET deleted_at = NOW(), updated_at = NOW()
-    WHERE id = $1::bigint AND deleted_at IS NULL
-    RETURNING id
-    `,
-    [aliasId],
-  );
-  if (!result.rows.length) {
-    const err = new Error("Mapping not found");
-    err.statusCode = 404;
-    throw err;
+  const aliasCols = await detectAliasColumns(pool);
+  if (aliasCols.softDelete) {
+    const result = await pool.query(
+      `
+      UPDATE distributor_product_mappings
+      SET deleted_at = NOW(), updated_at = NOW()
+      WHERE id = $1::bigint AND deleted_at IS NULL
+      RETURNING id
+      `,
+      [aliasId],
+    );
+    if (!result.rows.length) {
+      const err = new Error("Mapping not found");
+      err.statusCode = 404;
+      throw err;
+    }
+  } else {
+    const result = await pool.query(
+      `
+      DELETE FROM distributor_product_mappings
+      WHERE id = $1::bigint
+      RETURNING id
+      `,
+      [aliasId],
+    );
+    if (!result.rows.length) {
+      const err = new Error("Mapping not found");
+      err.statusCode = 404;
+      throw err;
+    }
   }
   return { id: aliasId };
 }
@@ -847,19 +852,6 @@ export async function exportCatalogRows(pool, distributorId) {
   const { products } = await fetchCatalog(pool, { distributorId });
   const rows = [];
   for (const p of products) {
-    if (!p.skus.length) {
-      rows.push({
-        brand: p.brand,
-        product: p.name,
-        productCode: p.code,
-        category: p.category,
-        sku: "",
-        size: "",
-        pack: "",
-        status: p.status,
-      });
-      continue;
-    }
     for (const s of p.skus) {
       rows.push({
         brand: p.brand,
@@ -905,7 +897,7 @@ function parseCsv(text) {
 }
 
 export async function importCatalogCsv(pool, brandId, csvText, userId) {
-  const supplierId = await resolveSupplierId(pool, brandId);
+  const resolvedBrandId = await resolveSupplierId(pool, brandId);
   const rows = parseCsv(String(csvText || ""));
   if (!rows.length) {
     const err = new Error("CSV file is empty");
@@ -917,15 +909,20 @@ export async function importCatalogCsv(pool, brandId, csvText, userId) {
   const idx = {
     brand: index("brand"),
     name: index("product", "product name"),
-    code: index("product code"),
+    code: index("product code", "sku", "sku code"),
     category: index("category"),
     sku: index("sku", "sku code"),
-    size: index("bottle size (ml)", "bottle size ml", "size ml"),
-    pack: index("bottles per case", "case pack"),
+    size: index("bottle size (ml)", "bottle size ml", "size ml", "size"),
+    pack: index("bottles per case", "case pack", "pack"),
     status: index("status"),
   };
-  if ([idx.name, idx.code, idx.sku, idx.size, idx.pack].some((x) => x < 0)) {
+  if ([idx.name, idx.size, idx.pack].some((x) => x < 0)) {
     const err = new Error("Use the CSV template columns");
+    err.statusCode = 400;
+    throw err;
+  }
+  if (idx.sku < 0 && idx.code < 0) {
+    const err = new Error("CSV needs a SKU / product code column");
     err.statusCode = 400;
     throw err;
   }
@@ -936,10 +933,10 @@ export async function importCatalogCsv(pool, brandId, csvText, userId) {
     await client.query("BEGIN");
     for (const r of rows) {
       const val = (k) => (idx[k] < 0 ? "" : String(r[idx[k]] ?? "").trim());
+      const skuCode = val("sku") || val("code");
       if (
         !val("name") ||
-        !val("code") ||
-        !val("sku") ||
+        !skuCode ||
         Number(val("size")) <= 0 ||
         Number(val("pack")) <= 0
       ) {
@@ -950,60 +947,38 @@ export async function importCatalogCsv(pool, brandId, csvText, userId) {
         `
         SELECT id FROM products
         WHERE deleted_at IS NULL
-          AND LOWER(BTRIM(scribebase_id)) = LOWER(BTRIM($1))
+          AND LOWER(BTRIM(sku_code)) = LOWER(BTRIM($1))
         LIMIT 1
         `,
-        [val("sku")],
+        [skuCode],
       );
       if (existingSku.rows.length) continue;
-
-      let line = await client.query(
-        `
-        SELECT id FROM product_lines
-        WHERE supplier_id = $1::bigint
-          AND LOWER(BTRIM(alpha_id)) = LOWER(BTRIM($2))
-        LIMIT 1
-        `,
-        [supplierId, val("code")],
-      );
-
-      if (!line.rows.length) {
-        const created = await client.query(
-          `
-          INSERT INTO product_lines (
-            supplier_id, name, alpha_id, description, status, created_at, updated_at
-          )
-          VALUES ($1, $2, $3, $4, 'Active', NOW(), NOW())
-          RETURNING id
-          `,
-          [supplierId, val("name"), val("code"), val("category") || "Other"],
-        );
-        line = created;
-      }
 
       const inactive = val("status").toLowerCase() === "inactive";
       await client.query(
         `
         INSERT INTO products (
-          product_line_id,
+          brand_id,
           name,
-          scribebase_id,
-          size,
-          size_units,
+          sku_code,
+          description,
+          size_value,
+          size_unit,
           units_per_case,
-          archived_at,
+          status,
           created_at,
           updated_at
         )
-        VALUES ($1, $2, $3, $4, 'ml', $5, $6, NOW(), NOW())
+        VALUES ($1::bigint, $2, $3, $4, $5, 'ML', $6, $7, NOW(), NOW())
         `,
         [
-          line.rows[0].id,
-          val("sku"),
-          val("sku"),
-          String(Number(val("size"))),
+          resolvedBrandId,
+          val("name"),
+          skuCode,
+          val("category") || null,
+          Number(val("size")),
           Number(val("pack")),
-          inactive ? new Date() : null,
+          inactive ? "INACTIVE" : "ACTIVE",
         ],
       );
       imported += 1;
@@ -1016,5 +991,5 @@ export async function importCatalogCsv(pool, brandId, csvText, userId) {
     client.release();
   }
 
-  return { imported, brandId, userId: userId ?? null };
+  return { imported, brandId: resolvedBrandId, userId: userId ?? null };
 }

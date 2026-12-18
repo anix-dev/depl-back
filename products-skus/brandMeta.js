@@ -18,17 +18,17 @@ export async function tableExists(client, tableName) {
   return rows.length > 0;
 }
 
-/** Helmsman: catalog scope id = suppliers.id = product_lines.supplier_id */
+/** Prefer depletion ``brands``; fall back to Helmsman ``suppliers`` if present. */
 export async function detectCatalogBrandMode(pool) {
   const client = pool;
   const hasSuppliers = await tableExists(client, "suppliers");
   const hasBrands = await tableExists(client, "brands");
 
-  if (hasSuppliers) {
-    return "suppliers";
-  }
   if (hasBrands) {
     return "brands";
+  }
+  if (hasSuppliers) {
+    return "suppliers";
   }
   return null;
 }
@@ -62,7 +62,7 @@ function supplierActiveClause() {
 }
 
 /**
- * Brand dropdown options: id is always product_lines.supplier_id (Helmsman-aligned).
+ * Brand dropdown options: ``brands.id`` (depletions) or ``suppliers.id`` (Helmsman).
  */
 export async function listBrands(pool) {
   const mode = await detectCatalogBrandMode(pool);
@@ -160,7 +160,7 @@ async function assertSupplierExists(pool, supplierId) {
 }
 
 /**
- * UI brand id → product_lines.supplier_id (Helmsman product_lines.supplier_id).
+ * UI brand id → ``brands.id`` (or Helmsman ``suppliers.id`` when brands missing).
  */
 export async function resolveSupplierId(pool, brandOrSupplierId) {
   const id = parsePositiveInt(brandOrSupplierId);

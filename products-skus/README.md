@@ -1,18 +1,18 @@
-# Products & SKUs module (portable)
+# Products & SKUs module
 
-Uses **Helmsman table names**. See **`TABLE_MAPPING.md`** for Depletions UI ↔ DB ↔ salesman.
+Catalog model: **`brands` → `products`** (SKU + size + pack in one table).  
+`product_lines` is deprecated — see `sql/004_drop_product_lines_use_brands_products.sql`.
 
-| Depletions concept | Table |
-|--------------------|--------|
-| Product (CM-BLANCO) | `product_lines` |
-| SKU (CM-BLN-750) | `products` |
-| Distributor alias | `distributor_product_mappings` (pattern: `ankaa_product_mappings`) |
+| Concept | Table |
+|---------|--------|
+| Brand | `brands` |
+| Product / SKU | `products` (`brand_id`, `sku_code`, `size_value`, …) |
+| Distributor alias | `distributor_product_mappings` |
 
 ## Install
 
-1. Copy this folder.
-2. Run `sql/001_depletion_product_catalog.sql` (skip `CREATE TABLE product_lines/products` if shared Helmsman DB already has them).
-3. For distributor inventory / orders: `sql/002_depletion_distributor_ops.sql`, then use `sql/003_depletion_distributor_inventory_query.sql` as the report template.
+1. Ensure `brands` + `products` exist (depletion schema).
+2. Run `sql/004_drop_product_lines_use_brands_products.sql` to detach / soft-retire `product_lines`.
 3. `mountProductsSkus(app, authMiddleware)` in host `index.js`.
 
-Requires: `distributors`, `states`, `state_distributors`, and **`suppliers`** (Helmsman brand workspace) when integrated. Catalog uses `product_lines.supplier_id` → `suppliers.id`. Optional `brands.supplier_id` links depletion onboarding to the same ids.
+Requires: `brands`, `products`, `distributors`, `states`, `state_distributors`.

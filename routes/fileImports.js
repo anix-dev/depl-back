@@ -18,10 +18,12 @@ import {
 import { parseUploadPreview } from "../lib/fileImportPreview.js";
 import {
   buildReviewSummaryFromRecords,
+  mapRunLayoutTemplate,
   mapStagingRowToReviewRecord,
 } from "../lib/fileImportReview.js";
 import {
   buildReconciliationPayload,
+  loadImportReconciliation,
   rematchImportStaging,
   resolveStagingIssue,
 } from "../lib/fileImportMatching.js";
@@ -298,6 +300,38 @@ function displayStatusFromImport({
     };
   }
 
+  // Post-reconciliation workflow wins over parser outcome labels.
+  if (
+    s === "PENDING_APPROVAL" ||
+    s === "AWAITING_APPROVAL" ||
+    s === "VALIDATED"
+  ) {
+    return {
+      display_status: "Pending approval",
+      status_variant: "pending",
+      progress: pct ?? 100,
+      current_stage: stage || "Approval",
+    };
+  }
+
+  if (s === "APPROVED" || s === "READY_TO_PUBLISH") {
+    return {
+      display_status: "Approved",
+      status_variant: "success",
+      progress: pct ?? 100,
+      current_stage: stage || "Publish",
+    };
+  }
+
+  if (s === "PUBLISHED") {
+    return {
+      display_status: "Published",
+      status_variant: "success",
+      progress: 100,
+      current_stage: stage || "Published",
+    };
+  }
+
   if (o === "BLOCKED" || s === "BLOCKED") {
     return {
       display_status: "Blocked",
@@ -326,7 +360,6 @@ function displayStatusFromImport({
   if (
     s === "COMPLETED" ||
     s === "COMPLETE" ||
-    s === "PUBLISHED" ||
     q === "COMPLETED" ||
     q === "DONE" ||
     r === "COMPLETED"
@@ -370,9 +403,18 @@ function isTerminalDisplayStatus(displayStatus) {
     s === "needs review" ||
     s === "blocked" ||
     s === "failed" ||
-    s === "completed"
+    s === "completed" ||
+    s === "pending approval" ||
+    s === "approved" ||
+    s === "published"
   );
 }
+
+const IMPORT_STAGE_STATUSES = {
+  validate: "PENDING_APPROVAL",
+  approve: "APPROVED",
+  publish: "PUBLISHED",
+};
 
 function parseImportIdParam(raw) {
   const text = String(raw || "").trim();
@@ -783,8 +825,8 @@ router.get("/:importId/processing-status", fileImportAuth, async (req, res) => {
 });
 
 /**
- * Reconciliation issues from staging + live catalog match
- * (Brand → brands, Product/SKU → products, alias → distributor_product_mappings).
+ * Reconciliation issues from parser staging (read-only).
+ * Matching is owned by the Python parser — this endpoint only loads results.
  */
 router.get("/:importId/reconciliation", fileImportAuth, async (req, res) => {
   const allowFallback = FILE_IMPORTS_SKIP_AUTH || FILE_IMPORTS_TEST_MODE;
@@ -807,8 +849,8 @@ router.get("/:importId/reconciliation", fileImportAuth, async (req, res) => {
       return res.status(404).json({ success: false, error: "Import not found" });
     }
 
-    const rematch = await rematchImportStaging(pool, importId, { persist: true });
-    if (!rematch.runId) {
+    const loaded = await loadImportReconciliation(pool, importId);
+    if (!loaded.runId) {
       return res.status(200).json({
         success: true,
         data: {
@@ -825,9 +867,9 @@ router.get("/:importId/reconciliation", fileImportAuth, async (req, res) => {
       SELECT outcome, source_rows, data_rows, staging_rows, status
       FROM file_import_runs WHERE id = $1::bigint
       `,
-      [rematch.runId],
+      [loaded.runId],
     );
-    const payload = buildReconciliationPayload(rematch.rows, runRes.rows[0] || {});
+    const payload = buildReconciliationPayload(loaded.rows, runRes.rows[0] || {});
     const meta = displayStatusFromImport({
       importStatus: importRow.import_status,
       queueStatus: importRow.queue_status,
@@ -841,7 +883,7 @@ router.get("/:importId/reconciliation", fileImportAuth, async (req, res) => {
       success: true,
       data: {
         import_id: importId,
-        run_id: rematch.runId,
+        run_id: loaded.runId,
         file_name: importRow.file_name,
         display_status: meta.display_status,
         status_variant:
@@ -849,11 +891,12 @@ router.get("/:importId/reconciliation", fileImportAuth, async (req, res) => {
         distributor_name: importRow.distributor_name,
         distributor_code: importRow.distributor_code,
         state_code: importRow.state_code,
-        catalog_products: rematch.catalog_products || [],
+        catalog_products: loaded.catalog_products || [],
         glossary: {
-          brand: "brands table (also product_lines.supplier_id)",
+          brand: "brands table",
           product_sku: "products table (sellable SKU / product)",
           distributor_alias: "distributor_product_mappings by distributor + state",
+          matching_owner: "depl_Parser MATCHING_ENTITIES (not Node)",
         },
         ...payload,
       },
@@ -863,6 +906,157 @@ router.get("/:importId/reconciliation", fileImportAuth, async (req, res) => {
     return res.status(500).json({
       success: false,
       error: err?.message || "Failed to load reconciliation",
+    });
+  }
+});
+
+/** Ask the Python parser to rematch catalog entities, then return reconciliation. */
+router.post("/:importId/rematch", fileImportAuth, async (req, res) => {
+  const allowFallback = FILE_IMPORTS_SKIP_AUTH || FILE_IMPORTS_TEST_MODE;
+  const actor = await resolveFileImportUser(req, { allowFallback });
+  if (actor.error) {
+    return res.status(actor.status || 401).json({
+      success: false,
+      error: actor.error,
+    });
+  }
+
+  const importId = parseImportIdParam(req.params.importId);
+  if (!importId) {
+    return res.status(400).json({ success: false, error: "Invalid import id" });
+  }
+
+  try {
+    const importRow = await loadFileImportById(pool, importId);
+    if (!importRow) {
+      return res.status(404).json({ success: false, error: "Import not found" });
+    }
+
+    const rematch = await rematchImportStaging(pool, importId);
+    if (!rematch.runId) {
+      return res.status(200).json({
+        success: true,
+        data: {
+          import_id: importId,
+          run_id: null,
+          message: "Parser has not produced staging rows yet.",
+          parser_rematch: rematch.parser_rematch,
+          ...buildReconciliationPayload([], {}),
+        },
+      });
+    }
+
+    if (rematch.parser_rematch && rematch.parser_rematch.ok === false) {
+      return res.status(502).json({
+        success: false,
+        error:
+          rematch.parser_rematch.error ||
+          "Parser rematch failed. Redeploy depl-parser or set PARSER_REMATCH_LOCAL=true.",
+        parser_rematch: rematch.parser_rematch,
+      });
+    }
+
+    const runRes = await pool.query(
+      `
+      SELECT outcome, source_rows, data_rows, staging_rows, status
+      FROM file_import_runs WHERE id = $1::bigint
+      `,
+      [rematch.runId],
+    );
+    const payload = buildReconciliationPayload(rematch.rows, runRes.rows[0] || {});
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        import_id: importId,
+        run_id: rematch.runId,
+        catalog_products: rematch.catalog_products || [],
+        parser_rematch: rematch.parser_rematch,
+        ...payload,
+      },
+    });
+  } catch (err) {
+    console.error("POST /api/file-imports/:id/rematch:", err);
+    return res.status(500).json({
+      success: false,
+      error: err?.message || "Failed to rematch via parser",
+    });
+  }
+});
+
+/**
+ * Advance import through post-reconciliation stages:
+ *   validate → PENDING_APPROVAL
+ *   approve  → APPROVED
+ *   publish  → PUBLISHED
+ */
+router.post("/:importId/advance", fileImportAuth, async (req, res) => {
+  const allowFallback = FILE_IMPORTS_SKIP_AUTH || FILE_IMPORTS_TEST_MODE;
+  const actor = await resolveFileImportUser(req, { allowFallback });
+  if (actor.error) {
+    return res.status(actor.status || 401).json({
+      success: false,
+      error: actor.error,
+    });
+  }
+
+  const importId = parseImportIdParam(req.params.importId);
+  if (!importId) {
+    return res.status(400).json({ success: false, error: "Invalid import id" });
+  }
+
+  const stage = String(req.body?.stage || req.body?.action || "")
+    .trim()
+    .toLowerCase();
+  const nextStatus = IMPORT_STAGE_STATUSES[stage];
+  if (!nextStatus) {
+    return res.status(400).json({
+      success: false,
+      error: "stage must be validate, approve, or publish",
+    });
+  }
+
+  try {
+    const importRow = await loadFileImportById(pool, importId);
+    if (!importRow) {
+      return res.status(404).json({ success: false, error: "Import not found" });
+    }
+
+    await pool.query(
+      `
+      UPDATE file_imports
+      SET status = $2,
+          updated_at = now()
+      WHERE id = $1::bigint
+      `,
+      [importId, nextStatus],
+    );
+
+    const refreshed = await loadFileImportById(pool, importId);
+    const meta = displayStatusFromImport({
+      importStatus: refreshed?.import_status || nextStatus,
+      queueStatus: refreshed?.queue_status,
+      runStatus: refreshed?.run_status,
+      outcome: refreshed?.outcome,
+      progressPercent: refreshed?.progress_percent ?? 100,
+      currentStage: refreshed?.current_stage,
+    });
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        import_id: importId,
+        stage,
+        import_status: nextStatus,
+        display_status: meta.display_status,
+        status_variant: meta.status_variant,
+      },
+    });
+  } catch (err) {
+    console.error("POST /api/file-imports/:id/advance:", err);
+    return res.status(500).json({
+      success: false,
+      error: err?.message || "Failed to advance import",
     });
   }
 });
@@ -900,18 +1094,19 @@ router.post("/:importId/resolve-issue", fileImportAuth, async (req, res) => {
       productId,
     });
 
-    const rematch = await rematchImportStaging(pool, importId, { persist: true });
-    const runRes = rematch.runId
+    // Reload parser staging only — do not re-classify in Node
+    const loaded = await loadImportReconciliation(pool, importId);
+    const runRes = loaded.runId
       ? await pool.query(
           `
           SELECT outcome, source_rows, data_rows, staging_rows, status
           FROM file_import_runs WHERE id = $1::bigint
           `,
-          [rematch.runId],
+          [loaded.runId],
         )
       : { rows: [] };
     const payload = buildReconciliationPayload(
-      rematch.rows || [],
+      loaded.rows || [],
       runRes.rows[0] || {},
     );
 
@@ -920,7 +1115,7 @@ router.post("/:importId/resolve-issue", fileImportAuth, async (req, res) => {
       data: {
         resolved,
         import_id: importId,
-        catalog_products: rematch.catalog_products || [],
+        catalog_products: loaded.catalog_products || [],
         ...payload,
       },
     });
@@ -963,7 +1158,10 @@ router.get("/:importId/review-rows", fileImportAuth, async (req, res) => {
       SELECT
         id, status, outcome, progress_percent, current_stage,
         source_rows, data_rows, excluded_rows, staging_rows,
-        warning_count, blocking_error_count, result_summary
+        warning_count, blocking_error_count, result_summary,
+        layout_id, layout_code, layout_version, layout_status,
+        layout_confidence, layout_evidence, rule_snapshot,
+        model_used, template_reused, report_type
       FROM file_import_runs
       WHERE file_import_id = $1::bigint
       ORDER BY id DESC
@@ -979,6 +1177,7 @@ router.get("/:importId/review-rows", fileImportAuth, async (req, res) => {
           import_id: importId,
           run_id: null,
           records: [],
+          layout_template: null,
           message:
             "Parser has not produced a run yet. Wait until processing finishes.",
           ...buildReviewSummaryFromRecords([], null),
@@ -988,11 +1187,19 @@ router.get("/:importId/review-rows", fileImportAuth, async (req, res) => {
 
     const stagingRes = await pool.query(
       `
-      SELECT *
-      FROM file_import_staging_rows
-      WHERE file_import_id = $1::bigint
-        AND import_run_id = $2::bigint
-      ORDER BY source_row_number NULLS LAST, id ASC
+      SELECT
+        s.*,
+        b.brand_name AS matched_brand_name,
+        p.name AS matched_product_name,
+        p.sku_code AS matched_sku_code
+      FROM file_import_staging_rows s
+      LEFT JOIN brands b
+        ON b.id = s.brand_id AND b.deleted_at IS NULL
+      LEFT JOIN products p
+        ON p.id = s.sku_id AND p.deleted_at IS NULL
+      WHERE s.file_import_id = $1::bigint
+        AND s.import_run_id = $2::bigint
+      ORDER BY s.source_row_number NULLS LAST, s.id ASC
       LIMIT $3::int
       `,
       [importId, run.id, limit],
@@ -1002,6 +1209,7 @@ router.get("/:importId/review-rows", fileImportAuth, async (req, res) => {
       mapStagingRowToReviewRecord(row, index),
     );
     const summary = buildReviewSummaryFromRecords(records, run);
+    const layoutTemplate = mapRunLayoutTemplate(run);
 
     return res.status(200).json({
       success: true,
@@ -1011,6 +1219,7 @@ router.get("/:importId/review-rows", fileImportAuth, async (req, res) => {
         outcome: run.outcome || null,
         run_status: run.status || null,
         records,
+        layout_template: layoutTemplate,
         message: records.length
           ? null
           : "Parser finished but no staging rows were written for this run.",
